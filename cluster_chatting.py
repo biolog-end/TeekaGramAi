@@ -1,4 +1,18 @@
-"""Один последовательный авто-режим для группы и личек её участников."""
+"""Авто-режим с личными ветками: основной чат + по одной личке за раз.
+
+`BranchController` - контроллер любого авто-режима (группа или личка). Пока
+ветки нет, он ведёт себя как обычный авто-режим одного чата. Команда модели
+`write_person(кто)` открывает ветку: бот уходит в личку, основной чат ждёт.
+В личке модель получает контекст основного чата одним блоком системного
+промпта. Временный возврат в основной чат на один ответ: из группы - когда
+бота позвали, из лички - когда там набралось `dm_branch_return_after_messages`
+входящих. После `exit()`/`ignore()`/простоя ветка записывается в память
+(если не «Без обязательств»), и бот сразу делает один ход в основном чате с
+контекстом лички. Ответ человека в уже закрытую ветку открывает её снова.
+
+`ClusterController` - тот же контроллер для группы, который вдобавок сам
+подхватывает лички всех участников группы.
+"""
 
 import asyncio
 from collections import deque
@@ -11,28 +25,29 @@ import time
 
 import app_state
 import auto_activity
+import bot_commands
 import character_utils
 import events
 import key_pool
 import model_fallbacks
-import providers
 import settings_manager
-from cluster_prompts import (CLUSTER_GROUP_COMMANDS_PROMPT, DEFAULT_DM_PROMPT,
-                             DEFAULT_GROUP_PROMPT, DEFAULT_CONTEXT_PROMPT)
 from gemini_utils import BASE_GEMENI_MODEL, build_generation_config, generate_chat_reply_original
 from instance_paths import private_path
 from shared_storage import file_lock, read_json, write_json
 from sticker_guard import generate_with_sticker_guard
-from auto_chat_cycle import (AutoChatDecision, AutoChatState, check_auto_chat,
+from auto_chat_cycle import (AutoChatDecision, AutoChatState, AutoTarget, SEND_ATTEMPTED,
                              register_chat as register_auto_chat,
                              unregister_chat as unregister_auto_chat)
 
 
 MEMORY_STATE_FILE = private_path('cluster_memory.json')
-COMMAND_RE = re.compile(r'(?<![\w])(?P<name>exit|ignore|ls)\s*\(\s*(?P<arg>[^)]*)\)', re.I)
+COMMAND_RE = re.compile(r'(?<![\w])(?P<name>exit|ignore)\s*\(\s*(?P<arg>[^)]*)\)', re.I)
+AFTER_BRANCH_ATTEMPTS = 3
 
 _registry_lock = threading.Lock()
-_registry = None
+_registry = {}
+# Личка → корневой чат, чей авто-режим открыл в ней ветку.
+_claims = {}
 
 DM_OVERRIDE_KEYS = {
     'auto_mode_check_interval', 'auto_mode_initial_wait',
@@ -44,6 +59,16 @@ DM_OVERRIDE_KEYS = {
     'image_choosing_delay_min', 'image_choosing_delay_max',
     'image_additional_delay_min', 'image_additional_delay_max',
 }
+
+# Ключи промптов ветки по типу основного чата.
+_GROUP_TEMPLATES = {'branch': 'cluster_dm_prompt', 'return': 'cluster_group_prompt',
+                    'after': 'cluster_group_after_prompt', 'context': 'cluster_context_prompt'}
+_DM_TEMPLATES = {'branch': 'dm_branch_prompt', 'return': 'dm_branch_return_prompt',
+                 'after': 'dm_branch_after_prompt', 'context': 'dm_branch_context_prompt'}
+
+
+def _templates(root_id):
+    return _GROUP_TEMPLATES if root_id < 0 else _DM_TEMPLATES
 
 
 def dm_branch_settings(settings):
@@ -57,8 +82,8 @@ def dm_branch_settings(settings):
 
 
 def extract_commands(text, allowed=None):
-    """Убирает служебные команды из любого места ответа, возвращает последнее действие."""
-    allowed = set(allowed or ('exit', 'ignore', 'ls'))
+    """Убирает exit()/ignore() из любого места ответа, возвращает последнее действие."""
+    allowed = set(allowed or ('exit', 'ignore'))
     action = None
     def remove(match):
         nonlocal action
@@ -70,10 +95,23 @@ def extract_commands(text, allowed=None):
             action = ('exit', None)
         elif name == 'ignore' and re.fullmatch(r'-?\d+', arg):
             action = ('ignore', int(arg))
-        elif name == 'ls' and arg:
-            action = ('ls', arg)
         return ''
     cleaned = COMMAND_RE.sub(remove, text or '')
+    return cleaned.strip(), action
+
+
+def parse_root_reply(text):
+    """Ответ в основном чате: write_person() → ('write', [цели])."""
+    cleaned, writes = bot_commands.extract_writes(text)
+    return cleaned.strip(), (('write', writes) if writes else None)
+
+
+def parse_branch_reply(text):
+    """Ответ в личке: exit()/ignore() или write_person() (только как возврат назад)."""
+    cleaned, action = extract_commands(text)
+    cleaned, writes = bot_commands.extract_writes(cleaned)
+    if writes and action is None:
+        action = ('write', writes)
     return cleaned.strip(), action
 
 
@@ -82,6 +120,13 @@ def _format_template(template, **values):
     # писать собственные скобки или JSON. Подставляем только наши маркеры.
     return re.sub(r'\{([a-z_]+)\}',
                   lambda match: str(values.get(match.group(1), match.group(0))), template)
+
+
+def _template_values(root_name, dm_name, root_history, dm_history):
+    root_text = _history_text(root_history or [])
+    return {'group_name': root_name, 'origin_name': root_name, 'dm_name': dm_name,
+            'group_context': root_text, 'origin_context': root_text,
+            'dm_context': _history_text(dm_history or [])}
 
 
 def _history_text(history):
@@ -100,26 +145,66 @@ def _is_called(text, aliases):
                for name in aliases if name and len(name) >= 2)
 
 
-def register(group_id, inbox, aliases, own_id):
-    global _registry
+# --- реестр событий Telegram --------------------------------------------------
+
+def register(root_id, inbox, aliases=(), own_id=None, *, auto_join=False, known=None,
+             sessions=None, wake=None):
+    """Подписывает авто-режим чата на входящие основного чата и его личек.
+
+    auto_join - брать в очередь лички всех участников группы (кластер); иначе
+    только лички из known (открытые write_person). wake будит ожидание
+    основного чата, когда пишут в одну из личек.
+    """
     with _registry_lock:
-        _registry = {'group_id': group_id, 'inbox': inbox, 'aliases': aliases, 'own_id': own_id,
-                     'members': {}, 'last_scan': 0}
+        _registry[root_id] = {'root_id': root_id, 'inbox': inbox, 'aliases': list(aliases),
+                              'own_id': own_id, 'members': {}, 'auto_join': auto_join,
+                              'known': known if known is not None else set(),
+                              'sessions': sessions, 'wake': wake}
 
 
-def unregister(group_id):
-    global _registry
+def update_identity(root_id, aliases, own_id):
     with _registry_lock:
-        if _registry and _registry['group_id'] == group_id:
-            _registry = None
+        entry = _registry.get(root_id)
+        if entry:
+            entry['aliases'] = list(aliases)
+            entry['own_id'] = own_id
+
+
+def unregister(root_id):
+    with _registry_lock:
+        _registry.pop(root_id, None)
+        for dm_id in [dm for dm, owner in _claims.items() if owner == root_id]:
+            _claims.pop(dm_id, None)
+
+
+def claim(dm_id, root_id):
+    """Закрепляет личку за веткой авто-режима root_id. Возвращает владельца."""
+    with _registry_lock:
+        return _claims.setdefault(dm_id, root_id)
+
+
+def branch_owner(chat_id):
+    """Корневой чат, в чьей ветке сейчас эта личка, или None."""
+    with _registry_lock:
+        return _claims.get(chat_id)
+
+
+def close_branch(dm_id):
+    """Просит владельца ветки закрыть личку навсегда (собеседник заблокирован)."""
+    with _registry_lock:
+        entries = list(_registry.values())
+    for entry in entries:
+        if dm_id in entry['known'] or (entry['sessions'] is not None
+                                       and entry['sessions'].active == dm_id):
+            entry['inbox'].put(('blocked', dm_id, 0, False, time.monotonic()))
 
 
 def notify(event):
     """Telethon callback: classification is async; no read acknowledgement."""
     with _registry_lock:
-        registry = _registry
-    if registry:
-        asyncio.create_task(_classify(event, registry))
+        entries = list(_registry.values())
+    for entry in entries:
+        asyncio.create_task(_classify(event, entry))
 
 
 async def _member(client, registry, sender_id):
@@ -129,7 +214,7 @@ async def _member(client, registry, sender_id):
     if cached and cached[1] > time.monotonic():
         return cached[0]
     try:
-        await client.get_permissions(registry['group_id'], sender_id)
+        await client.get_permissions(registry['root_id'], sender_id)
         result = True
     except Exception as exc:
         # Ошибка доступа не означает, что пользователь не состоит в группе.
@@ -148,17 +233,27 @@ async def _classify(event, registry):
             return
         chat_id = event.chat_id
         message = event.message
-        if chat_id == registry['group_id']:
-            called = _is_called(message.message, registry['aliases'])
-            reply_id = getattr(message, 'reply_to_msg_id', None)
-            if reply_id:
-                replied = await client.get_messages(chat_id, ids=reply_id)
-                called = called or bool(replied and replied.sender_id == registry.get('own_id'))
-            registry['inbox'].put(('group', chat_id, message.id, called, time.monotonic()))
-        elif getattr(event, 'is_private', False) and await _member(client, registry, getattr(message, 'sender_id', None)):
+        root_id = registry['root_id']
+        if chat_id == root_id:
+            sessions = registry.get('sessions')
+            called = False
+            # Упоминание нужно только группе и только пока бот в личке.
+            if root_id < 0 and (sessions is None or sessions.active is not None):
+                called = _is_called(message.message, registry['aliases'])
+                reply_id = getattr(message, 'reply_to_msg_id', None)
+                if reply_id and not called:
+                    replied = await client.get_messages(chat_id, ids=reply_id)
+                    called = bool(replied and replied.sender_id == registry.get('own_id'))
+            registry['inbox'].put(('root', chat_id, message.id, called, time.monotonic()))
+        elif getattr(event, 'is_private', False) and (
+                chat_id in registry['known']
+                or (registry['auto_join']
+                    and await _member(client, registry, getattr(message, 'sender_id', None)))):
             registry['inbox'].put(('dm', chat_id, message.id, False, time.monotonic()))
+            if registry.get('wake'):
+                registry['wake']()
     except Exception:
-        logging.exception('Кластер: ошибка классификации нового сообщения')
+        logging.exception('Ветки: ошибка классификации нового сообщения')
 
 
 async def scan_unread(group_id, member_cache):
@@ -171,10 +266,46 @@ async def scan_unread(group_id, member_cache):
             continue
         chat_id = dialog.id
         if chat_id == group_id:
-            found.append(('group', chat_id, dialog.message.id, False, time.monotonic()))
+            found.append(('root', chat_id, dialog.message.id, False, time.monotonic()))
         elif getattr(dialog, 'is_user', False) and await _member(client, member_cache, chat_id):
             found.append(('dm', chat_id, dialog.message.id, False, time.monotonic()))
     return found, None
+
+
+def request_write(chat_id, target):
+    """write_person() вне хода авто-режима (ручная генерация, отдельный ход).
+
+    Передаёт цель авто-режиму чата; если он не работает - включает его, и он
+    сразу уходит в личку. Возвращает текст ошибки или None.
+    """
+    import auto_control
+    import scattered_chatting
+
+    if scattered_chatting.is_running():
+        return 'Работает разрозненный режим: write_person() не выполняется.'
+    owner = branch_owner(chat_id)
+    if owner is not None:
+        return f'Этот чат - личная ветка авто-режима чата {owner}; отсюда новую личку не открыть.'
+    wake = None
+    with app_state.auto_mode_lock:
+        info = app_state.auto_mode_workers.get(chat_id)
+        alive = bool(info and info.get('status') == 'active'
+                     and info.get('thread') and info['thread'].is_alive())
+        if alive:
+            info.setdefault('write_requests', []).append(target)
+            wake = info.get('wake')
+    if alive:
+        if wake:
+            wake()
+        return None
+    error, _ = auto_control.start(chat_id, write_requests=[target])
+    return error
+
+
+def _take_write_requests(chat_id):
+    with app_state.auto_mode_lock:
+        info = app_state.auto_mode_workers.get(chat_id) or {}
+        return info.pop('write_requests', None) or []
 
 
 class SessionQueue:
@@ -204,7 +335,7 @@ class SessionQueue:
         return self.active
 
     def add_priority(self, chat_id, when):
-        """Ставит явную `ls()`-инициацию первой, не прерывая уже активную личку."""
+        """Ставит явную write_person()-инициацию первой, не прерывая уже активную личку."""
         self.ignored.pop(chat_id, None)
         if not self.add(chat_id, when):
             return False
@@ -224,15 +355,6 @@ class SessionQueue:
 
 def _memory_state_key(character_id, group_id, dm_id):
     return f'{character_id}:{group_id}:{dm_id}'
-
-
-def _mark_inactive(group_id, progress):
-    with app_state.auto_mode_lock:
-        worker = app_state.auto_mode_workers.get(group_id)
-        if worker:
-            worker['status'] = 'inactive'
-    events.publish('auto_mode', {'status': 'inactive'}, chat_id=group_id)
-    progress('stopped', 'Кластерный режим выключен.')
 
 
 def _save_dm_memory(character_id, group_id, dm_id, dm_name, history, model_name, settings, progress):
@@ -263,26 +385,26 @@ def _save_dm_memory(character_id, group_id, dm_id, dm_name, history, model_name,
     return True
 
 
-def _ensure_dm_context(character_id, group_id, dm_id, group_name, dm_name, group_history, dm_history,
+def _ensure_dm_context(character_id, root_id, dm_id, root_name, dm_name, root_history, dm_history,
                        settings, stop_event, progress):
     current = _dm_context(dm_id, character_id)
     if current.strip() or stop_event.is_set():
         return current
+    template = settings.get(_templates(root_id)['context'], '')
+    if not template.strip():
+        return ''
     character = character_utils.get_character(character_id) or {}
-    model = character.get('memory_model_name') or providers.memory_model_for(
-        settings.get('model_name') or BASE_GEMENI_MODEL)
-    prompt = _format_template(settings.get('cluster_context_prompt') or DEFAULT_CONTEXT_PROMPT,
-                              group_name=group_name, dm_name=dm_name,
-                              group_context=_history_text(group_history),
-                              dm_context=_history_text(dm_history))
+    chain = character_utils.memory_model_chain(character)
+    prompt = _format_template(template, **_template_values(root_name, dm_name,
+                                                           root_history, dm_history))
     prompt += '\n\nЛичность персонажа:\n' + character.get('personality_prompt', '')
     prompt += '\n\nПамять персонажа:\n' + character.get('memory_prompt', '')
-    config = {'provider': 'openai', 'allow_paid_overage': bool(settings.get('allow_paid_overage'))} \
-        if providers.provider_for_model(model) == 'openai' else None
-    progress('context', f'Создаю контекст личного чата: {model}', model=model)
-    text, error = generate_chat_reply_original(model_name=model, system_prompt=prompt,
+    progress('context', f'Создаю контекст личного чата: {" → ".join(chain)}', model=chain[0])
+    text, error = generate_chat_reply_original(
+        model_name=chain[0], chain=chain, system_prompt=prompt,
         chat_history=[{'role': 'user', 'parts': [{'text': 'Составь контекст для этой личной переписки.'}]}],
-        config=config)
+        config=character_utils.memory_generation_config(chain, settings.get('allow_paid_overage')),
+        stop_event=stop_event)
     if error or not text or stop_event.is_set():
         progress('error', f'Не удалось создать контекст лички: {error or "пустой ответ"}', level='error')
         return ''
@@ -295,246 +417,522 @@ def _ensure_dm_context(character_id, group_id, dm_id, group_name, dm_name, group
         return specific['chat_context_prompt']
 
 
-def cluster_mode_worker(group_id, stop_event):
-    """Меняет активный чат, а каждый чат ведёт единый цикл авто-режима."""
-    from bot_logic import send_generated_reply
-    from telegram_utils import (get_chat_info, get_formatted_history, run_in_telegram_loop,
-                                wait_for_chat_send_slot)
-    inbox = queue.Queue()
-    sessions = SessionQueue()
-    seen = {}
-    states = {group_id: AutoChatState(last_own_sent_at=time.monotonic())}
-    start_requests = {}
-    group_requested = False
-    progress = lambda phase, message, **details: auto_activity.record(
-        group_id, phase, message, **details)
-    group_settings = settings_manager.get_chat_settings(group_id)
-    character_id = group_settings.get('active_character_id')
-    character = character_utils.get_character(character_id) if character_id else None
-    if not character:
-        progress('error', 'Для кластерного режима выберите персонажа группы.', level='error')
-        _mark_inactive(group_id, progress)
-        return
-    info, error = run_in_telegram_loop(get_chat_info(group_id))
-    if error or not info:
-        progress('error', f'Не удалось открыть группу: {error}', level='error')
-        _mark_inactive(group_id, progress)
-        return
-    group_name = info['name']
-    me, me_error = run_in_telegram_loop(_get_me())
-    if me_error or not me:
-        progress('error', f'Не удалось определить Telegram-аккаунт: {me_error}', level='error')
-        _mark_inactive(group_id, progress)
-        return
-    aliases = [character.get('name', ''), getattr(me, 'username', ''), getattr(me, 'first_name', '')]
-    register(group_id, inbox, aliases, getattr(me, 'id', None))
-    register_auto_chat(group_id, states[group_id])
+class BranchController:
+    """Правила авто-режима с личными ветками для общего bot_logic.auto_mode_worker.
 
-    def state_for(chat_id):
-        state = states.get(chat_id)
+    Цикл проверки, паузы, генерация и отправка - те же, что в обычном
+    авто-режиме. Контроллер только выбирает чат на каждом обороте (основной
+    или активная личка), добавляет промпты ветки и после хода обрабатывает
+    write_person()/exit()/ignore() и выход из лички.
+    """
+
+    auto_join = False
+
+    def __init__(self, root_id, *, bridge=None, get_history=None, get_info=None,
+                 wait_slot=None, load_settings=None, now=None):
+        from telegram_utils import (get_chat_info, get_formatted_history, run_in_telegram_loop,
+                                    wait_for_chat_send_slot)
+        self.chat_id = root_id
+        self.worker_name = f'AutoMode-{root_id}'
+        self.stopped_message = 'Авто-режим выключен.'
+        self.progress = lambda phase, message, **details: auto_activity.record(
+            root_id, phase, message, **details)
+        self.bridge = bridge or run_in_telegram_loop
+        self.get_history = get_history or get_formatted_history
+        self.get_info = get_info or get_chat_info
+        self.wait_slot = wait_slot or wait_for_chat_send_slot
+        self.load_settings = load_settings or settings_manager.get_chat_settings
+        self.now = now or time.monotonic
+        self.root_state = AutoChatState(last_own_sent_at=self.now())
+        self.states = {root_id: self.root_state}
+        self.inbox = queue.Queue()
+        self.sessions = SessionQueue()
+        self.known = set()
+        self.seen = {}
+        self.start_requests = {}
+        self.root_requested = False
+        self.root_unread = 0
+        self.after_branch = None
+        self.visible_chat = root_id
+        self.next_scan = 0.0
+        self.registered = False
+        self.identity_loaded = False
+        self.settings = {}
+        self.character_id = None
+        self.character = None
+        self.root_name = str(root_id)
+        self.own_id = None
+
+    # --- жизненный цикл -------------------------------------------------
+
+    def start(self, stop_event):
+        self._register()
+        return True
+
+    def _register(self, aliases=()):
+        register(self.chat_id, self.inbox, aliases, self.own_id, auto_join=self.auto_join,
+                 known=self.known, sessions=self.sessions, wake=self.root_state.wake_event.set)
+        register_auto_chat(self.chat_id, self.root_state)
+        self.registered = True
+
+    def _load_identity(self):
+        """Имя основного чата и свой аккаунт: нужны только веткам, грузятся один раз."""
+        if self.identity_loaded:
+            return None
+        info, error = self.bridge(self.get_info(self.chat_id))
+        if error or not info:
+            return f'Не удалось открыть чат: {error}'
+        me, me_error = self.bridge(_get_me())
+        if me_error or not me:
+            return f'Не удалось определить Telegram-аккаунт: {me_error}'
+        self.root_name = info['name']
+        self.own_id = getattr(me, 'id', None)
+        aliases = [(self.character or {}).get('name', ''), getattr(me, 'username', ''),
+                   getattr(me, 'first_name', '')]
+        update_identity(self.chat_id, aliases, self.own_id)
+        self.identity_loaded = True
+        return None
+
+    def close(self):
+        if self.registered:
+            unregister(self.chat_id)
+        for tracked_chat_id, tracked_state in list(self.states.items()):
+            unregister_auto_chat(tracked_chat_id, tracked_state)
+        if self.sessions.active is not None:
+            try:
+                self._leave(self.sessions.active, closing=True)
+            except Exception:
+                logging.exception('Не удалось записать личку при остановке авто-режима')
+        if self.registered:
+            self._show(self.chat_id)
+
+    # --- выбор чата -----------------------------------------------------
+
+    def _refresh(self, stop_event):
+        """Перечитывает настройки и персонажа. True / None (повторить) / False (стоп)."""
+        settings = self.load_settings(self.chat_id)
+        character_id = settings.get('active_character_id')
+        character = character_utils.get_character(character_id) if character_id else None
+        if not character:
+            self.progress('error', 'Персонаж не выбран или не найден.', level='error')
+            self.progress('idle', 'Повторная проверка персонажа через 60 секунд.', duration_s=60)
+            stop_event.wait(60)
+            return None
+        with app_state.auto_mode_lock:
+            status = app_state.auto_mode_workers.get(self.chat_id, {}).get('status', 'inactive')
+        if status != 'active':
+            return False
+        self.settings, self.character_id, self.character = settings, character_id, character
+        return True
+
+    def _branching(self):
+        """Есть ли ветки: тогда очередь событий опрашивается часто, а не по интервалу."""
+        return self.auto_join or self.sessions.active is not None or bool(self.sessions.pending) \
+            or self.after_branch is not None
+
+    def root_target(self, stop_event):
+        """Ход в основном чате по правилам веток (для разовых ходов)."""
+        settings = self.load_settings(self.chat_id)
+        character_id = settings.get('active_character_id')
+        character = character_utils.get_character(character_id) if character_id else None
+        if not character:
+            self.progress('error', 'Персонаж не выбран или не найден.', level='error')
+            return None
+        self.settings, self.character_id, self.character = settings, character_id, character
+        self._show(self.chat_id)
+        target_settings, turn_kwargs = self._rules(self.chat_id, stop_event,
+                                                   active_dm=self.sessions.active)
+        return AutoTarget(self.chat_id, self.root_state, target_settings, character_id,
+                          character, turn_kwargs=turn_kwargs)
+
+    def select(self, stop_event):
+        """Возвращает AutoTarget, None (повторить оборот) или False (остановиться)."""
+        refreshed = self._refresh(stop_event)
+        if not refreshed:
+            return refreshed
+        root_id = self.chat_id
+        settings = self.settings
+
+        for target in _take_write_requests(root_id):
+            self._open_branch([target])
+        self._scan_if_due()
+        self._drain_inbox(block=self._branching())
+
+        if self.sessions.active is None and self.after_branch is not None:
+            return self._after_branch_target(stop_event)
+
+        active = self.sessions.next()
+        if active is not None and active in self.sessions.exit_action:
+            action = self.sessions.exit_action[active]
+            ignore = action[1] if action[0] == 'ignore' else None
+            if self._leave(active, ignore_minutes=ignore):
+                self.sessions.exit_action.pop(active, None)
+            else:
+                stop_event.wait(30)
+            return None
+
+        if active is not None and self.root_requested:
+            chat_id, state, chat_settings = root_id, self.root_state, settings
+            allow_timeout, active_dm = False, active
+        elif active is not None:
+            chat_id, state = active, self._state_for(active)
+            chat_settings = dm_branch_settings(settings) if root_id < 0 else dict(settings)
+            allow_timeout, active_dm = False, None
+        else:
+            chat_id, state, chat_settings = root_id, self.root_state, settings
+            allow_timeout, active_dm = True, None
+        self._show(chat_id)
+
+        target_settings, turn_kwargs = self._rules(chat_id, stop_event, chat_settings,
+                                                   active_dm=active_dm)
+        forced_trigger = ('start_dm' if chat_id != root_id
+                          and chat_id in self.start_requests else None)
+        # Пока есть ветки, очередь событий опрашивается каждые полсекунды, поэтому
+        # проверка чата не спит до срока интервала, а сразу возвращает управление.
+        return AutoTarget(chat_id, state, target_settings, self.character_id, self.character,
+                          allow_timeout=allow_timeout, block_until_due=not self._branching(),
+                          forced_trigger=forced_trigger, turn_kwargs=turn_kwargs)
+
+    def _after_branch_target(self, stop_event):
+        """Бонусный ход в основном чате сразу после конца лички."""
+        self._show(self.chat_id)
+        target_settings, turn_kwargs = self._rules(
+            self.chat_id, stop_event, after_dm=self.after_branch['id'])
+        return AutoTarget(self.chat_id, self.root_state, target_settings, self.character_id,
+                          self.character, allow_timeout=False, block_until_due=False,
+                          forced_trigger='branch_done', turn_kwargs=turn_kwargs)
+
+    def _rules(self, chat_id, stop_event, chat_settings=None, active_dm=None, after_dm=None):
+        return _turn_rules(
+            chat_id, self.chat_id, self.root_name, self.character_id,
+            self.settings if chat_settings is None else chat_settings,
+            stop_event, self.progress, self.get_history, self.get_info, self.bridge,
+            active_dm=active_dm, after_dm=after_dm)
+
+    def _scan_if_due(self):
+        pass
+
+    def _drain_inbox(self, block=True):
+        pending_events = []
+        try:
+            if block:
+                pending_events.append(self.inbox.get(timeout=0.5))
+            while True:
+                pending_events.append(self.inbox.get_nowait())
+        except queue.Empty:
+            pass
+        for kind, chat_id, message_id, called, when in pending_events:
+            if kind == 'blocked':
+                self.known.discard(chat_id)
+                self.start_requests.pop(chat_id, None)
+                if chat_id in self.sessions.pending:
+                    self.sessions.pending.remove(chat_id)
+                if self.sessions.active == chat_id:
+                    self.sessions.exit_action[chat_id] = ('ignore', -1)
+                else:
+                    self.sessions.ignored[chat_id] = -1
+                continue
+            if message_id <= self.seen.get(chat_id, 0):
+                continue
+            self.seen[chat_id] = message_id
+            if kind == 'dm':
+                # Если адресат write_person() успел написать сам, отвечаем на его
+                # реальное сообщение вместо искусственного начала диалога.
+                self.start_requests.pop(chat_id, None)
+                if self.sessions.add(chat_id, when):
+                    self._state_for(chat_id).force_check()
+                    chosen = self.sessions.next()
+                    if chosen == chat_id:
+                        self.progress('cluster_queue', f'Личка {chat_id}: активная саб-сессия.')
+                    else:
+                        place = list(self.sessions.pending).index(chat_id) + 1
+                        self.progress('cluster_queue', f'Личка {chat_id}: pending, место {place}.')
+            elif kind == 'root' and self.sessions.active is not None:
+                # Событие выбирает основной чат для следующего хода, но не запускает
+                # генерацию. Решение принимает обычная проверка истории.
+                if self.chat_id < 0:
+                    requested = called
+                else:
+                    self.root_unread += 1
+                    limit = int(self.settings.get('dm_branch_return_after_messages', 0) or 0)
+                    requested = limit > 0 and self.root_unread >= limit
+                if requested and not self.root_requested:
+                    self.root_requested = True
+                    self.root_state.force_check()
+
+    # --- реакция на итог проверки и хода ---------------------------------
+
+    def on_check_error(self, target, error, stop_event):
+        self.progress('error', f'Не удалось проверить чат {target.chat_id}: {error}',
+                      duration_s=30, level='error')
+        if self._branching():
+            target.state.next_check_at = time.monotonic() + 30
+        else:
+            stop_event.wait(30)
+
+    def after_idle(self, target, stop_event):
+        state = target.state
+        nothing_to_answer = (state.latest_role == 'model'
+                             or state.latest_marker == state.last_processed_marker)
+        if target.chat_id == self.chat_id:
+            # Позвали, но отвечать уже не на что: возвращаемся в личку.
+            if self.root_requested and self.sessions.active is not None \
+                    and nothing_to_answer and not state.pending_incoming():
+                self.root_requested = False
+                self.root_unread = 0
+            return
+        # В активной личке таймаут означает завершение саб-сессии, а не
+        # инициативное сообщение. Общий цикл уже проверил реальную историю,
+        # поэтому новое входящее здесь не потеряется.
+        active = self.sessions.active
+        if active is None or target.chat_id != active:
+            return
+        idle_minutes = max(0.1, float(self.settings.get('cluster_dm_idle_minutes', 4)))
+        last_sent = self.sessions.last_sent.get(active)
+        if not nothing_to_answer or state.pending_incoming() or last_sent is None \
+                or time.monotonic() - last_sent < idle_minutes * 60:
+            return
+        if not self._leave(active):
+            self.sessions.last_sent[active] = time.monotonic() - idle_minutes * 60 + 30
+
+    def after_turn(self, target, decision, outcome, action, stop_event):
+        """False останавливает авто-режим."""
+        root_id = self.chat_id
+        chat_id = target.chat_id
+        if outcome == 'forbidden':
+            if chat_id == root_id:
+                return self._stop_forbidden()
+            # В эту личку писать нельзя: уходим без записи памяти и больше
+            # не возвращаемся в неё до перезапуска режима.
+            self.start_requests.pop(chat_id, None)
+            if self.sessions.active == chat_id:
+                self.sessions.leave(-1)
+                self.progress('cluster_queue',
+                              f'Личка {chat_id}: писать туда нельзя, возвращаюсь назад.')
+                self._activate_next()
+            return True
+
+        if decision.trigger == 'branch_done':
+            self.after_branch['attempts'] = self.after_branch.get('attempts', 0) + 1
+            if outcome in SEND_ATTEMPTED or outcome == 'obsolete' \
+                    or self.after_branch['attempts'] >= AFTER_BRANCH_ATTEMPTS:
+                left_id = self.after_branch['id']
+                # Ход ответил и на входящее, если оно было последним.
+                target.state.last_processed_marker = target.state.latest_marker
+                self.after_branch = None
+                if outcome == 'sent' and action and action[0] == 'write':
+                    self._open_branch(action[1], skip=left_id)
+                self._activate_next()
+            return True
+
+        if decision.trigger == 'start_dm':
+            if outcome in ('sent', 'failed'):
+                self.start_requests.pop(chat_id, None)
+            if outcome == 'failed' and self.sessions.active == chat_id:
+                # Первое сообщение не ушло: разговора нет, записывать нечего.
+                self.sessions.leave()
+                self.progress('cluster_queue',
+                              f'Личка {chat_id}: не удалось начать разговор, возвращаюсь назад.')
+                self._activate_next()
+                return True
+            if outcome == 'retry':
+                # Ошибка генерации не должна добавлять к 20-секундной паузе
+                # ещё и обычный интервал проверки перед инициативной личкой.
+                target.state.force_check()
+
+        if chat_id != root_id and outcome in SEND_ATTEMPTED:
+            # Время последней попытки: от него считается выход из лички по простою.
+            self.sessions.last_sent[chat_id] = time.monotonic()
+            if outcome == 'sent' and action:
+                if action[0] == 'write':
+                    self._write_from_branch(chat_id, action[1])
+                else:
+                    self.sessions.exit_action[chat_id] = action
+        elif chat_id == root_id and outcome == 'sent' and action and action[0] == 'write':
+            self._open_branch(action[1])
+
+        if chat_id == root_id and self.root_requested:
+            if outcome == 'obsolete' or (outcome in SEND_ATTEMPTED
+                                         and not target.state.pending_incoming()):
+                self.root_requested = False
+                self.root_unread = 0
+        return True
+
+    def _stop_forbidden(self):
+        from bot_logic import FORBIDDEN_STOP_MESSAGE
+        self.stopped_message = FORBIDDEN_STOP_MESSAGE
+        return False
+
+    # --- ветки ----------------------------------------------------------
+
+    def _open_branch(self, targets, skip=None):
+        """write_person() из основного чата: ставит лички первыми в очередь."""
+        import auto_control
+
+        error = self._load_identity()
+        if error:
+            self.progress('error', f'write_person(): {error}', level='error')
+            return
+        for target in reversed(list(targets)):
+            resolved, error = self.bridge(bot_commands.resolve_write_target(target, self.chat_id))
+            if error or not resolved:
+                self.progress('error', f'write_person({target}): {error or "не найден"}',
+                              level='error')
+                continue
+            dm_id, name = resolved['id'], resolved['name']
+            if dm_id in (self.chat_id, self.own_id):
+                self.progress('idle', f'write_person({target}): это текущий чат, пропускаю.')
+                continue
+            if dm_id == skip:
+                self.progress('idle', f'write_person({target}): разговор с {name} только что '
+                              'закончился, заново не открываю.')
+                continue
+            if dm_id == self.sessions.active:
+                continue
+            owner = claim(dm_id, self.chat_id)
+            if owner != self.chat_id:
+                self.progress('error', f'write_person({target}): личкой с {name} уже управляет '
+                              f'авто-режим чата {owner}.', level='error')
+                continue
+            if auto_control.worker_active(dm_id):
+                self.progress('error', f'write_person({target}): в личке с {name} работает '
+                              'свой авто-режим.', level='error')
+                continue
+            if self.character_id:
+                bot_commands.ensure_character_in_dm(dm_id, self.character_id)
+            self.known.add(dm_id)
+            if not self.sessions.add_priority(dm_id, time.monotonic()):
+                continue
+            self.start_requests[dm_id] = resolved
+            self._state_for(dm_id).force_check()
+            self.progress('cluster_queue', f'write_person(): начинаю личный разговор с {name}.')
+
+    def _write_from_branch(self, dm_id, targets):
+        """write_person() из лички: к основному чату - это выход, остальное игнорируется."""
+        if any(self._is_root_target(target, dm_id) for target in targets):
+            self.sessions.exit_action[dm_id] = ('exit', None)
+            self.progress('cluster_queue', 'write_person() из лички ведёт назад - выхожу из лички.')
+            return
+        self.progress('idle', f'write_person({", ".join(targets)}) из лички не выполняется: '
+                      'сначала нужно закончить этот разговор.')
+
+    def _is_root_target(self, target, dm_id):
+        query = (target or '').strip()
+        if query.casefold().lstrip('@') == self.root_name.casefold().lstrip('@'):
+            return True
+        if query.startswith('@'):
+            resolved, _ = self.bridge(bot_commands.resolve_write_target(query, dm_id))
+            return bool(resolved and resolved['id'] == self.chat_id)
+        return False
+
+    def _state_for(self, chat_id):
+        state = self.states.get(chat_id)
         if state is None:
             state = AutoChatState(last_own_sent_at=time.monotonic())
-            states[chat_id] = state
+            self.states[chat_id] = state
             register_auto_chat(chat_id, state)
         return state
 
-    visible_chat = None
-
-    def show_active_chat(chat_id):
-        nonlocal visible_chat
-        if chat_id == visible_chat:
+    def _show(self, chat_id):
+        if chat_id == self.visible_chat:
             return
-        visible_chat = chat_id
+        self.visible_chat = chat_id
         events.publish('cluster_active_chat', {
-            'root_chat_id': group_id,
+            'root_chat_id': self.chat_id,
             'active_chat_id': chat_id,
         })
 
-    show_active_chat(group_id)
-    next_scan = 0.0
-    try:
-        while not stop_event.is_set():
-            settings = settings_manager.get_chat_settings(group_id)
-            if settings.get('active_character_id') != character_id:
-                progress('error', 'Персонаж группы изменился. Перезапустите кластерный режим.',
-                         level='error')
-                break
+    def _activate_next(self):
+        if self.after_branch is not None:
+            return
+        following = self.sessions.next()
+        if following is not None:
+            self._state_for(following).force_check()
+            self.progress('cluster_queue', f'Личка {following}: следующая активная саб-сессия.')
 
-            if time.monotonic() >= next_scan:
-                with _registry_lock:
-                    registry = _registry
-                if registry:
-                    found, scan_error = run_in_telegram_loop(
-                        scan_unread(group_id, registry), timeout=120)
-                    if scan_error:
-                        progress('error', f'Не удалось проверить непрочитанные чаты: {scan_error}',
-                                 level='error')
-                    else:
-                        for item in found or []:
-                            inbox.put(item)
-                next_scan = time.monotonic() + 30
-
-            pending_events = []
-            try:
-                pending_events.append(inbox.get(timeout=0.5))
-                while True:
-                    pending_events.append(inbox.get_nowait())
-            except queue.Empty:
-                pass
-            for kind, chat_id, message_id, called, when in pending_events:
-                if message_id <= seen.get(chat_id, 0):
-                    continue
-                seen[chat_id] = message_id
-                if kind == 'dm':
-                    # Если адресат `ls()` успел написать сам, отвечаем на его
-                    # реальное сообщение вместо искусственного начала диалога.
-                    start_requests.pop(chat_id, None)
-                    if sessions.add(chat_id, when):
-                        state_for(chat_id).force_check()
-                        chosen = sessions.next()
-                        if chosen == chat_id:
-                            progress('cluster_queue', f'Личка {chat_id}: активная саб-сессия.')
-                        else:
-                            place = list(sessions.pending).index(chat_id) + 1
-                            progress('cluster_queue', f'Личка {chat_id}: pending, место {place}.')
-                elif kind == 'group' and sessions.active is not None and called:
-                    # Событие выбирает группу для следующего хода, но не запускает
-                    # генерацию. Решение принимает обычная проверка истории ниже.
-                    group_requested = True
-                    states[group_id].force_check()
-
-            active = sessions.next()
-            if active is not None and active in sessions.exit_action:
-                action = sessions.exit_action[active]
-                if _leave_dm(active, sessions, character_id, group_id, settings, progress,
-                             get_formatted_history, get_chat_info, run_in_telegram_loop,
-                             ignore_minutes=action[1] if action[0] == 'ignore' else None):
-                    sessions.exit_action.pop(active, None)
-                    following = sessions.next()
-                    if following is not None:
-                        state_for(following).force_check()
-                        progress('cluster_queue',
-                                 f'Личка {following}: следующая активная саб-сессия.')
-                else:
-                    stop_event.wait(30)
-                continue
-
-            if active is not None and group_requested:
-                selected_chat = group_id
-                selected_state = states[group_id]
-                selected_settings = settings
-                allow_timeout = False
-                active_dm_context = active
-            elif active is not None:
-                selected_chat = active
-                selected_state = state_for(active)
-                selected_settings = dm_branch_settings(settings)
-                allow_timeout = False
-                active_dm_context = None
+    def _leave(self, dm_id, ignore_minutes=None, closing=False):
+        info, _ = self.bridge(self.get_info(dm_id))
+        dm_name = (info or {}).get('name', str(dm_id))
+        left = _leave_dm(dm_id, self.sessions, self.character_id, self.chat_id, self.settings,
+                         self.progress, self.get_history, self.get_info, self.bridge,
+                         ignore_minutes=ignore_minutes, dm_name=dm_name)
+        if left and not closing:
+            self.root_requested = False
+            self.root_unread = 0
+            # Пустой промпт «после лички» - без бонусного хода.
+            if (self.settings.get(_templates(self.chat_id)['after']) or '').strip():
+                self.after_branch = {'id': dm_id, 'name': dm_name}
+                self.root_state.force_check()
             else:
-                selected_chat = group_id
-                selected_state = states[group_id]
-                selected_settings = settings
-                allow_timeout = True
-                active_dm_context = None
+                self._activate_next()
+        return left
 
-            show_active_chat(selected_chat)
 
-            forced_trigger = ('start_dm' if selected_chat != group_id
-                              and selected_chat in start_requests else None)
-            decision, check_error = check_auto_chat(
-                selected_chat, selected_settings, selected_state, stop_event, progress,
-                run_in_telegram_loop, get_formatted_history, wait_for_chat_send_slot,
-                allow_timeout=allow_timeout, acknowledge=True, block_until_due=False,
-                forced_trigger=forced_trigger,
-                now_fn=lambda: time.monotonic())
-            if check_error == 'stopped':
-                break
-            if check_error:
-                progress('error', f'Не удалось проверить чат {selected_chat}: {check_error}',
-                         level='error')
-                selected_state.next_check_at = time.monotonic() + 30
-                continue
+class ClusterController(BranchController):
+    """Кластер: ветки группы плюс лички всех её участников без write_person()."""
 
-            if decision:
-                selected_state.begin_turn()
-                try:
-                    outcome, action = _reply(
-                        selected_chat, group_id, group_name, character_id, selected_settings,
-                        stop_event, progress, send_generated_reply, get_formatted_history,
-                        get_chat_info, wait_for_chat_send_slot, run_in_telegram_loop,
-                        active_dm=active_dm_context, state=selected_state, decision=decision,
-                        character=character)
-                    if outcome == 'sent':
-                        if decision.trigger == 'pending_incoming':
-                            selected_state.resolve_pending(decision.pending_serial)
-                        elif decision.trigger == 'start_dm':
-                            start_requests.pop(selected_chat, None)
-                        selected_state.mark_sent(selected_settings, now_fn=lambda: time.monotonic())
-                        if selected_chat != group_id:
-                            sessions.last_sent[selected_chat] = time.monotonic()
-                            if action:
-                                sessions.exit_action[selected_chat] = action
-                        else:
-                            if action and action[0] == 'ls':
-                                member, member_error = run_in_telegram_loop(
-                                    resolve_group_member(group_id, action[1], getattr(me, 'id', None)))
-                                if member_error or not member:
-                                    progress('error', member_error or 'Не удалось определить участника для ls().',
-                                             level='error')
-                                else:
-                                    dm_id = member['id']
-                                    sessions.add_priority(dm_id, time.monotonic())
-                                    start_requests[dm_id] = member
-                                    state_for(dm_id).force_check()
-                                    progress('cluster_queue',
-                                             f'ls(): начинаю личный разговор с {member["name"]}.')
-                            if group_requested and not selected_state.pending_incoming():
-                                group_requested = False
-                    elif decision.trigger == 'start_dm':
-                        # Ошибка генерации не должна добавлять к 20-секундной паузе
-                        # ещё и обычный интервал проверки перед инициативной личкой.
-                        selected_state.force_check()
-                    elif outcome == 'obsolete' and selected_chat == group_id and group_requested:
-                        group_requested = False
-                finally:
-                    selected_state.finish_turn()
-                if outcome == 'stopped':
-                    break
-                continue
+    auto_join = True
 
-            # В активной личке таймаут означает завершение саб-сессии, а не
-            # инициативное сообщение. Перед выходом общий цикл уже проверил
-            # реальную историю, поэтому новое входящее здесь не потеряется.
-            if active is not None and selected_chat == active:
-                idle_minutes = max(0.1, float(settings.get('cluster_dm_idle_minutes', 4)))
-                last_sent = sessions.last_sent.get(active)
-                if selected_state.latest_role == 'model' and last_sent is not None \
-                        and time.monotonic() - last_sent >= idle_minutes * 60:
-                    if _leave_dm(active, sessions, character_id, group_id, settings, progress,
-                                 get_formatted_history, get_chat_info, run_in_telegram_loop):
-                        following = sessions.next()
-                        if following is not None:
-                            state_for(following).force_check()
-                            progress('cluster_queue',
-                                     f'Личка {following}: следующая активная саб-сессия.')
-                    else:
-                        sessions.last_sent[active] = time.monotonic() - idle_minutes * 60 + 30
-    except Exception:
-        logging.exception('Ошибка кластерного режима группы %s', group_id)
-        progress('error', 'Кластерный режим прерван из-за ошибки.', level='error')
-    finally:
-        unregister(group_id)
-        for tracked_chat_id, tracked_state in list(states.items()):
-            unregister_auto_chat(tracked_chat_id, tracked_state)
-        if sessions.active is not None:
-            try:
-                _leave_dm(sessions.active, sessions, character_id, group_id, group_settings,
-                          progress, get_formatted_history, get_chat_info, run_in_telegram_loop)
-            except Exception:
-                logging.exception('Не удалось записать личку при остановке кластера')
-        show_active_chat(group_id)
-        _mark_inactive(group_id, progress)
+    def __init__(self, group_id):
+        super().__init__(group_id)
+        self.stopped_message = 'Кластерный режим выключен.'
+        self.visible_chat = None
+
+    def start(self, stop_event):
+        group_id = self.chat_id
+        self.settings = self.load_settings(group_id)
+        self.character_id = self.settings.get('active_character_id')
+        self.character = (character_utils.get_character(self.character_id)
+                          if self.character_id else None)
+        if not self.character:
+            return self._fail_start('Для кластерного режима выберите персонажа группы.')
+        self._register()
+        error = self._load_identity()
+        if error:
+            return self._fail_start(error)
+        self._show(group_id)
+        return True
+
+    def _fail_start(self, message):
+        self.progress('error', message, level='error')
+        self.stopped_message = 'Кластерный режим не запущен: ' + message
+        return False
+
+    def _refresh(self, stop_event):
+        self.settings = settings = self.load_settings(self.chat_id)
+        if settings.get('active_character_id') != self.character_id:
+            self.progress('error', 'Персонаж группы изменился. Перезапустите кластерный режим.',
+                          level='error')
+            self.stopped_message = 'Кластерный режим остановлен: персонаж группы изменился.'
+            return False
+        return True
+
+    def _stop_forbidden(self):
+        self.stopped_message = ('Кластерный режим остановлен: аккаунт не может писать '
+                                'в основную группу. Проверьте, что он состоит в группе '
+                                'и ему разрешено отправлять сообщения.')
+        return False
+
+    def _scan_if_due(self):
+        if time.monotonic() < self.next_scan:
+            return
+        with _registry_lock:
+            registry = _registry.get(self.chat_id)
+        if registry:
+            found, scan_error = self.bridge(scan_unread(self.chat_id, registry), timeout=120)
+            if scan_error:
+                self.progress('error', f'Не удалось проверить непрочитанные чаты: {scan_error}',
+                              level='error')
+            else:
+                for item in found or []:
+                    self.inbox.put(item)
+        self.next_scan = time.monotonic() + 30
+
+
+def cluster_mode_worker(group_id, stop_event):
+    """Кластерный режим - это обычный авто-режим с правилами ClusterController."""
+    from bot_logic import auto_mode_worker
+    auto_mode_worker(group_id, stop_event, ClusterController(group_id))
 
 
 async def _get_me():
@@ -554,11 +952,11 @@ def _member_labels(user):
 
 
 async def resolve_group_member(group_id, query, own_id=None):
-    """Ищет участника группы для `ls(name)` и возвращает его личный chat id."""
+    """Ищет участника группы для write_person(имя) и возвращает его личный chat id."""
     import telegram_utils
     wanted = ' '.join(str(query or '').strip().split())
     if not wanted:
-        return None, 'В команде ls() не указано имя пользователя.'
+        return None, 'В команде write_person() не указано имя пользователя.'
     normalized = wanted.casefold()
     try:
         participants = await telegram_utils.client.get_participants(
@@ -591,18 +989,21 @@ async def resolve_group_member(group_id, query, own_id=None):
     return {'id': int(user.id), 'name': display}, None
 
 
-def _leave_dm(dm_id, sessions, character_id, group_id, settings, progress,
-              get_formatted_history, get_chat_info, run_in_telegram_loop, ignore_minutes=None):
+def _leave_dm(dm_id, sessions, character_id, root_id, settings, progress,
+              get_formatted_history, get_chat_info, run_in_telegram_loop, ignore_minutes=None,
+              dm_name=None):
+    back = 'в группу' if root_id < 0 else 'назад'
     if settings.get('cluster_no_commitment'):
         sessions.leave(ignore_minutes)
-        progress('cluster_queue', f'Вернулся в группу после разговора в личке {dm_id}; память отключена.')
+        progress('cluster_queue', f'Вернулся {back} после разговора в личке {dm_id}; память отключена.')
         return True
-    info, _ = run_in_telegram_loop(get_chat_info(dm_id))
-    dm_name = (info or {}).get('name', str(dm_id))
+    if dm_name is None:
+        info, _ = run_in_telegram_loop(get_chat_info(dm_id))
+        dm_name = (info or {}).get('name', str(dm_id))
     history, error = run_in_telegram_loop(get_formatted_history(
         dm_id, limit=settings.get('num_messages_to_fetch', 65), settings=settings, acknowledge=False))
     if not error and history:
-        saved = _save_dm_memory(character_id, group_id, dm_id, dm_name, history,
+        saved = _save_dm_memory(character_id, root_id, dm_id, dm_name, history,
                                 settings.get('model_name') or BASE_GEMENI_MODEL, settings, progress)
     else:
         progress('error', f'Не удалось сохранить личку {dm_name}: {error or "история пуста"}', level='error')
@@ -610,26 +1011,76 @@ def _leave_dm(dm_id, sessions, character_id, group_id, settings, progress,
     if not saved:
         return False
     sessions.leave(ignore_minutes)
-    progress('cluster_queue', f'Вернулся в группу после разговора с {dm_name}.')
+    progress('cluster_queue', f'Вернулся {back} после разговора с {dm_name}.')
     return True
+
+
+def _turn_rules(chat_id, root_id, root_name, character_id, settings, stop_event, progress,
+                get_formatted_history, get_chat_info, run_in_telegram_loop, active_dm=None,
+                after_dm=None):
+    """Правила одного хода с ветками: настройки чата и аргументы generate_auto_turn.
+
+    В личке - контекст основного чата; в основном чате - контекст лички, пока
+    бот в ней (active_dm) или сразу после неё (after_dm). Контекст всегда
+    идёт одним блоком в системный промпт, а не репликами истории.
+    """
+    is_dm = chat_id != root_id
+    templates = _templates(root_id)
+    limit = settings.get('num_messages_to_fetch', 65)
+    target_settings = dict(settings)
+    if is_dm:
+        target_settings['chat_context_prompt'] = _dm_context(chat_id, character_id)
+
+    def add_branch_context(prompt, history, chat_info):
+        chat_name = (chat_info or {}).get('name', str(chat_id))
+        if is_dm:
+            root_history, root_error = run_in_telegram_loop(get_formatted_history(
+                root_id, limit=limit, settings=settings, acknowledge=False))
+            if root_error:
+                return prompt, f'Не удалось загрузить контекст основного чата: {root_error}'
+            context = _ensure_dm_context(
+                character_id, root_id, chat_id, root_name, chat_name,
+                root_history, history, settings, stop_event, progress)
+            if context and context not in prompt:
+                prompt += '\n\nКонтекст именно этого личного чата:\n' + context
+            template = settings.get(templates['branch']) or ''
+            if template.strip():
+                prompt += '\n\n' + _format_template(
+                    template, **_template_values(root_name, chat_name, root_history, history))
+            return prompt, None
+        dm_id, key = ((active_dm, 'return') if active_dm is not None else
+                      (after_dm, 'after') if after_dm is not None else (None, None))
+        template = settings.get(templates[key]) or '' if key else ''
+        if template.strip():
+            dm_info, _ = run_in_telegram_loop(get_chat_info(dm_id))
+            dm_name = (dm_info or {}).get('name', str(dm_id))
+            dm_history, dm_error = run_in_telegram_loop(get_formatted_history(
+                dm_id, limit=limit, settings=settings, acknowledge=False))
+            if dm_error:
+                return prompt, f'Не удалось загрузить контекст лички: {dm_error}'
+            prompt += '\n\n' + _format_template(
+                template, **_template_values(root_name, dm_name, history, dm_history))
+        return prompt, None
+
+    # Память лички пишется при выходе из неё (_save_dm_memory), поэтому
+    # обычная память авто-режима включена только для основного чата.
+    return target_settings, {
+        'prompt_modifier': add_branch_context,
+        'response_parser': parse_branch_reply if is_dm else parse_root_reply,
+        'enable_standard_memory': not is_dm,
+        'activity_chat_id': root_id,
+    }
 
 
 def _reply(chat_id, group_id, group_name, character_id, settings, stop_event, progress,
            send_generated_reply, get_formatted_history, get_chat_info,
            wait_for_chat_send_slot, run_in_telegram_loop, active_dm=None,
-           timeout_trigger=False, state=None, decision=None, character=None):
-    """Добавляет кластерный контекст к общей генерации авто-режима."""
+           timeout_trigger=False, state=None, decision=None, character=None, after_dm=None):
+    """Один ход с правилами веток вне цикла (ручные вызовы и офлайн-тесты)."""
     from bot_logic import generate_auto_turn
 
-    is_dm = chat_id != group_id
-    target_settings = dict(settings)
-    if is_dm:
-        target_settings['chat_context_prompt'] = _dm_context(chat_id, character_id)
     character = character or character_utils.get_character(character_id) or {}
     state = state or AutoChatState(last_own_sent_at=time.monotonic())
-
-    # Совместимость с прямыми вызовами и офлайн-тестами: worker всегда уже
-    # приносит решение из check_auto_chat, поэтому второй цикл тут не создаётся.
     if decision is None:
         slot, slot_error = run_in_telegram_loop(wait_for_chat_send_slot(
             chat_id, stop_event=stop_event, progress=progress, force_refresh=True))
@@ -640,49 +1091,12 @@ def _reply(chat_id, group_id, group_name, character_id, settings, stop_event, pr
             return 'retry', None
         decision = AutoChatDecision('timeout' if timeout_trigger else 'incoming')
 
-    def add_cluster_context(prompt, history, chat_info):
-        chat_name = (chat_info or {}).get('name', str(chat_id))
-        if is_dm:
-            group_history, group_error = run_in_telegram_loop(get_formatted_history(
-                group_id, limit=settings.get('num_messages_to_fetch', 65),
-                settings=settings, acknowledge=False))
-            if group_error:
-                return prompt, f'Не удалось загрузить контекст группы: {group_error}'
-            context = _ensure_dm_context(
-                character_id, group_id, chat_id, group_name, chat_name,
-                group_history, history, settings, stop_event, progress)
-            if context and context not in prompt:
-                prompt += '\n\nКонтекст именно этого личного чата:\n' + context
-            prompt += '\n\n' + _format_template(
-                settings.get('cluster_dm_prompt') or DEFAULT_DM_PROMPT,
-                group_name=group_name, dm_name=chat_name,
-                group_context=_history_text(group_history),
-                dm_context=_history_text(history))
-        else:
-            prompt += '\n\n' + CLUSTER_GROUP_COMMANDS_PROMPT
-            if active_dm is not None:
-                dm_info, _ = run_in_telegram_loop(get_chat_info(active_dm))
-                dm_name = (dm_info or {}).get('name', str(active_dm))
-                dm_history, dm_error = run_in_telegram_loop(get_formatted_history(
-                    active_dm, limit=settings.get('num_messages_to_fetch', 65),
-                    settings=settings, acknowledge=False))
-                if dm_error:
-                    return prompt, f'Не удалось загрузить контекст лички: {dm_error}'
-                prompt += '\n\n' + _format_template(
-                    settings.get('cluster_group_prompt') or DEFAULT_GROUP_PROMPT,
-                    group_name=group_name, dm_name=dm_name,
-                    dm_context=_history_text(dm_history or []),
-                    group_context=_history_text(history))
-        return prompt, None
-
-    response_parser = ((lambda text: extract_commands(text, ('exit', 'ignore')))
-                       if is_dm else
-                       (lambda text: extract_commands(text, ('ls',))))
-
+    target_settings, turn_kwargs = _turn_rules(
+        chat_id, group_id, group_name, character_id, settings, stop_event, progress,
+        get_formatted_history, get_chat_info, run_in_telegram_loop, active_dm=active_dm,
+        after_dm=after_dm)
     return generate_auto_turn(
         chat_id, target_settings, character_id, character, state, decision,
-        stop_event, progress, prompt_modifier=add_cluster_context,
-        response_parser=response_parser,
-        enable_standard_memory=not is_dm, activity_chat_id=group_id,
-        bridge=run_in_telegram_loop, get_history_fn=get_formatted_history,
-        get_info_fn=get_chat_info, send_fn=send_generated_reply)
+        stop_event, progress, bridge=run_in_telegram_loop,
+        get_history_fn=get_formatted_history, get_info_fn=get_chat_info,
+        send_fn=send_generated_reply, **turn_kwargs)

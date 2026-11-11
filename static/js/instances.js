@@ -28,7 +28,7 @@
         data.instances.forEach(row => {
             const card = el('div', undefined, 'instance-card');
             card.append(el('strong', row.name), el('p', row.account_name + ' · порт ' + row.port, 'hint'), el('p', row.message));
-            card.append(el('p', 'Ключи: Gemini — ' + row.keys.gemini + ', OpenAI — ' + row.keys.openai, 'hint'));
+            card.append(el('p', 'Ключи: Gemini - ' + row.keys.gemini + ', OpenAI - ' + row.keys.openai, 'hint'));
             if (row.state === 'error' || row.state === 'unavailable' || row.state === 'stopped') card.append(el('p', 'Журнал запуска: ' + row.log, 'hint'));
             const actions = el('div', undefined, 'instance-actions');
             if (row.state === 'stopped') {

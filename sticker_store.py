@@ -2,11 +2,11 @@
 
 Схема v2: у каждого стикера есть quarantined, reviewed, use_count и last_used_ts.
 Читатель дописывает эти поля дефолтами на лету, так что старый файл не ломается.
-Наборы (записи с пустым списком stickers) остались как были — это описания паков.
+Наборы (записи с пустым списком stickers) остались как были - это описания паков.
 
-Карантин — это «модель получает стикер только текстом sticker(id=…), без картинки».
+Карантин - это «модель получает стикер только текстом sticker(id=…), без картинки».
 Туда стикер попадает только после отказа модели (см. sticker_guard), а не при первой
-встрече. Незнакомые стикеры просто запоминаются как `raw_<id>` — без имени, но с
+встрече. Незнакомые стикеры просто запоминаются как `raw_<id>` - без имени, но с
 картинкой в vision-режиме.
 
 Мутирующие операции берут блокировку модуля и сохраняют файл сразу, чтобы состояние
@@ -24,7 +24,7 @@ STICKER_JSON_FILE = 'data/stickers.json'
 QUARANTINE_PREFIX = 'raw_'   # кодовое имя для стикера, пришедшего из чата, но ещё не названного
 
 _lock = threading.RLock()
-_last_set_use = {}   # {set_name: ts} — только для «человечной» задержки, на диск не идёт
+_last_set_use = {}   # {set_name: ts} - только для «человечной» задержки, на диск не идёт
 
 
 def _default_sticker(record):
@@ -38,7 +38,7 @@ def _default_sticker(record):
         'set_short_name': record.get('set_short_name', ''),
         'emoji': record.get('emoji', ''),
         'quarantined': bool(record.get('quarantined', False)),
-        # Пользователь уже принял решение по карантинному стикеру — в списке ревью не показывать.
+        # Пользователь уже принял решение по карантинному стикеру - в списке ревью не показывать.
         'reviewed': bool(record.get('reviewed', False)),
         'use_count': int(record.get('use_count', 0)),
         'last_used_ts': float(record.get('last_used_ts', 0)),
@@ -88,7 +88,7 @@ def save(data):
 # ---------------------------------------------------------------------------
 
 def all_stickers(data=None):
-    """Плоский список (codename, sticker) — по всему файлу."""
+    """Плоский список (codename, sticker) - по всему файлу."""
     data = load() if data is None else data
     for codename, record in data.items():
         for sticker in record.get('stickers') or []:
@@ -147,7 +147,7 @@ def find_by_id(sticker_id, data=None):
 
 
 def id_to_codename(data=None):
-    """{sticker_id: codename} для названных стикеров. raw_* пропускаем — это не имя."""
+    """{sticker_id: codename} для названных стикеров. raw_* пропускаем - это не имя."""
     mapping = {}
     for codename, sticker in all_stickers(data):
         if codename.startswith(QUARANTINE_PREFIX):
@@ -175,9 +175,9 @@ def quarantined_ids(data=None):
 @locked(lambda: STICKER_JSON_FILE)
 def ingest_unknown(sticker_id, access_hash, set_id=None, set_access_hash=None,
                    set_title='', set_short_name='', emoji=''):
-    """Запоминает незнакомый стикер как `raw_<id>` — чтобы знать access_hash и пак.
+    """Запоминает незнакомый стикер как `raw_<id>` - чтобы знать access_hash и пак.
 
-    Идемпотентно: если стикер уже где-то есть — просто дописывает set_id, если пропал.
+    Идемпотентно: если стикер уже где-то есть - просто дописывает set_id, если пропал.
     Возвращает True, если это была новая запись.
     """
     try:
@@ -293,8 +293,8 @@ def describe(sticker_id, new_codename, description=''):
     """Переносит стикер под новое кодовое имя и пишет описание.
 
     Карантин не трогает: карантинный стикер так и остаётся «текстовым», но теперь
-    с именем — модель понимает, что это, и может его отправить.
-    Если кодовое имя занято другим набором — стикер добавляется туда.
+    с именем - модель понимает, что это, и может его отправить.
+    Если кодовое имя занято другим набором - стикер добавляется туда.
     """
     new_codename = (new_codename or '').strip().lower()
     if not new_codename:
@@ -341,7 +341,7 @@ def describe_set(set_name, description):
 
 
 # ---------------------------------------------------------------------------
-# Учёт использования — для «человечной» задержки перед отправкой
+# Учёт использования - для «человечной» задержки перед отправкой
 # ---------------------------------------------------------------------------
 
 @locked(lambda: STICKER_JSON_FILE)
@@ -356,14 +356,14 @@ def record_use(sticker_id):
         sticker['use_count'] = int(sticker.get('use_count', 0)) + 1
         sticker['last_used_ts'] = now
         save(data)
-        # Ключ «набор» для эвристики задержки — это префикс кодового имени до последнего _,
+        # Ключ «набор» для эвристики задержки - это префикс кодового имени до последнего _,
         # так работал старый structure_sticker_data. Без диска, только в памяти.
         set_key = codename.rsplit('_', 1)[0] if '_' in codename else codename
         _last_set_use[set_key] = now
 
 
 def last_set_use_ago(codename):
-    """Секунд назад мы отправляли стикер из этого набора; None — ни разу."""
+    """Секунд назад мы отправляли стикер из этого набора; None - ни разу."""
     set_key = codename.rsplit('_', 1)[0] if '_' in codename else codename
     ts = _last_set_use.get(set_key)
     if ts is None:

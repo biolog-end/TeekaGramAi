@@ -3,26 +3,68 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
-    <title>{% block title %}Telegram AI 42{% endblock %}</title>
+    <title>{% block title %}TeekaGramAi{% endblock %}</title>
+    {% if instance_number <= 3 %}
     <link rel="icon" href="{{ url_for('static', filename='favicons/favicon' + instance_number|string + '.ico') }}" type="image/x-icon">
+    {% else %}
+    <link rel="icon" href="{{ url_for('static', filename='favicons/teekagramai.png') }}" type="image/png">
+    {% endif %}
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script>
+        // Тему выставляем до первой отрисовки, иначе на миг мелькнёт чужая.
+        // ?theme=dark|warm в адресе перекрывает сохранённую и запоминается.
+        (function () {
+            var theme = 'warm';
+            try {
+                var fromUrl = new URLSearchParams(location.search).get('theme');
+                var saved = localStorage.getItem('teeka-theme');
+                theme = (fromUrl === 'dark' || fromUrl === 'warm') ? fromUrl : (saved === 'dark' ? 'dark' : 'warm');
+                if (fromUrl) localStorage.setItem('teeka-theme', theme);
+            } catch (e) {}
+            document.documentElement.setAttribute('data-theme', theme);
+        })();
+    </script>
 </head>
 <body>
-    <div class="container">
-        {% with messages = get_flashed_messages(with_categories=true) %}
-            {% if messages %}
-                <div class="flash-messages">
-                {% for category, message in messages %}
-                    <div class="alert alert-{{ category }}">{{ message }}</div>
-                {% endfor %}
-                </div>
+    <header class="topbar">
+        <a class="topbar-brand" href="{{ url_for('index') }}" title="К списку чатов">
+            <span class="logo">T</span>
+            <span>TeekaGramAi</span>
+            <span class="instance-label">{{ instance_name }}</span>
+        </a>
+        {% block topbar %}{% endblock %}
+        <div class="topbar-actions">
+            {% if is_managed_instance %}
+            <a class="btn" href="{{ instance_manager_url }}" target="_blank" rel="noopener" data-guide="instances">Инстансы</a>
+            {% else %}
+            <button type="button" class="btn" id="instances-open" data-guide="instances">Инстансы</button>
             {% endif %}
-        {% endwith %}
+            {% block topbar_actions %}{% endblock %}
+            {% if request.endpoint in ('index', 'chat_page') %}
+            <button type="button" class="btn" id="guide-open" title="Подсказки: что где и зачем">Гайд</button>
+            {% endif %}
+            <button type="button" class="btn btn-icon" id="theme-toggle"
+                    title="Переключить тему" aria-label="Переключить тему">◐</button>
+        </div>
+    </header>
 
+    <main class="page">
         {% block content %}{% endblock %}
-    </div>
+    </main>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
+    {% if not is_managed_instance %}{% include '_instance_manager.html' %}{% endif %}
+
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/gemini_limits.js') }}"></script>
+    {% if not is_managed_instance %}<script src="{{ url_for('static', filename='js/instances.js') }}"></script>{% endif %}
+    {% block scripts %}{% endblock %}
+    {% if request.endpoint in ('index', 'chat_page') %}
+    <script src="{{ url_for('static', filename='js/guide_scenarios.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/guide.js') }}"></script>
+    {% endif %}
 </body>
 </html>

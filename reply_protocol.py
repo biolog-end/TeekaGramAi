@@ -51,7 +51,7 @@ def strip_system_lines(text):
 
 
 def split_outside_reply(text, separator):
-    """{split} внутри цитаты — часть подсказки, а не граница сообщений."""
+    """{split} внутри цитаты - часть подсказки, а не граница сообщений."""
     ranges = [(m.start(), m.end()) for m in ANSWER_RE.finditer(text)]
     parts, last = [], 0
     for match in re.finditer(re.escape(separator), text):

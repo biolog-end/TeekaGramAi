@@ -5,7 +5,7 @@
     let config, current = null, response = null, runId = 0, instanceId = 0, status = 'inactive';
     let serverTime = 0, clockStart = 0;
     const entries = new Map();
-    const elapsedPhases = new Set(['request', 'memory', 'history', 'send_queue', 'telegram_send', 'correction_send']);
+    const elapsedPhases = new Set(['request', 'memory', 'history', 'send_queue', 'telegram_send', 'correction_send', 'voice_enhance', 'voice_tts']);
 
     function seconds(value) { return Math.max(0, value).toFixed(1).replace('.', ','); }
     function now() { return serverTime + (performance.now() - clockStart) / 1000; }

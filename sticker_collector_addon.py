@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 from telethon import TelegramClient, events
 from telethon.tl.types import InputDocument
+from sticker_store import telegram_sticker_meta
 
 load_dotenv()
 TELAGRAMM_API_ID = os.getenv('TELAGRAMM_API_ID')
@@ -145,7 +146,16 @@ async def main():
                     await send_and_track(client, my_chat_id, f"Ожидание описания для `{waiting_for_description_for}` отменено.", reply_to=message.id)
                     waiting_for_description_for = None
                 
-                temp_sticker_data = {"id": message.sticker.id, "access_hash": message.sticker.access_hash}
+                sticker_meta = telegram_sticker_meta(message.sticker)
+                temp_sticker_data = {
+                    "id": message.sticker.id,
+                    "access_hash": message.sticker.access_hash,
+                    "set_id": sticker_meta.get('set_id'),
+                    "set_access_hash": sticker_meta.get('set_access_hash'),
+                    "set_title": sticker_meta.get('set_title', ''),
+                    "set_short_name": sticker_meta.get('set_short_name', ''),
+                    "emoji": sticker_meta.get('emoji', ''),
+                }
                 logging.info(f"Получен стикер (ID: {temp_sticker_data['id']}). Ожидаю кодовое имя...")
                 await send_and_track(client, my_chat_id, "Стикер получен. Теперь отправьте его кодовое имя.", reply_to=message.id)
                 return

@@ -1,662 +1,270 @@
 {% extends "base.html" %}
 
-{% block title %}Чат с {{ chat_info.name if chat_info else '...' }}{% endblock %}
+{% block title %}{{ chat_info.name if chat_info else 'Чат' }} - TeekaGramAi{% endblock %}
+
+{% block topbar %}
+{% from '_avatar.html' import avatar %}
+{{ avatar(chat_id, chat_info.name if chat_info else '?', chat_info.photo_id if chat_info else none, 'sm') }}
+<div class="topbar-title">
+    <strong>{{ chat_info.name if chat_info else 'Неизвестный чат' }}</strong>
+    <span>ID {{ chat_id }} · инстанс #{{ instance_number }}</span>
+</div>
+{% endblock %}
+
+{% block topbar_actions %}
+<span class="conn" id="connection-badge" title="Канал живых обновлений">
+    <span class="dot"></span><span id="connection-text">подключение…</span>
+</span>
+{% if chat_id > 0 %}
+<button type="button" class="btn btn-sm" id="call-btn" title="Голосовой звонок через Gemini Live" hidden>
+    <svg class="icon-phone" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false">
+        <path fill="currentColor" d="M6.6 10.8c1.4 2.8 3.8 5.1 6.6 6.6l2.2-2.2c.3-.3.7-.4 1-.2 1.2.4 2.4.6 3.7.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1-9.4 0-17-7.6-17-17 0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.3.2 2.5.6 3.7.1.4 0 .7-.2 1l-2.4 2.1z"/>
+    </svg>
+    <span>Позвонить</span>
+</button>
+{% endif %}
+<a class="btn btn-sm" href="{{ url_for('index') }}">Чаты</a>
+{% endblock %}
 
 {% block content %}
 
-<div class="content-card"> 
-    <h1>Чат с {{ chat_info.name if chat_info else 'Неизвестный чат' }}</h1>
-    <p class="chat-id-display"><small>ID чата: {{ chat_id }}</small></p>
-
-    {% if history_error %}
-        <div class="alert alert-error">{{ history_error }}</div>
-    {% endif %}
-
-    <div class="update-history-form">
-        <form method="get" action="{{ url_for('chat_page', chat_id=chat_id) }}">
-             <label for="num_messages_to_load">Загрузить сообщений:</label>
-             <input type="number" name="limit" id="num_messages_to_load" value="{{ current_limit }}" min="1" max="500">
-             <button type="submit">Обновить</button>
-        </form>
+{# =========== ЧАТ =========== #}
+<section class="chat-panel">
+    <div class="chat-toolbar">
+        <label for="limit-input">Сообщений</label>
+        <input type="number" id="limit-input" value="{{ current_limit }}" min="1" max="500" class="input-narrow">
+        <button type="button" class="btn btn-sm" id="reload-history">Обновить</button>
+        <button type="button" class="btn btn-sm" id="open-export">Экспорт</button>
+        <span class="spacer"></span>
+        <span class="conn" id="auto-badge" data-status="{{ auto_mode_status }}"></span>
+        <button type="button" class="btn btn-sm" id="auto-toggle"></button>
     </div>
 
-    <h2>История сообщений ({{ 'Последние ' ~ history | length if history else 'Нет сообщений' }})</h2>
-    <div class="chat-history">
-        {% if history %}
-            {% for msg in history %}
-                <div class="message {{ msg.role }}">
-                    {% for part in msg.parts %}
-                        {% if part.text %}
-                            <pre>{{ part.text }}</pre>
-                        
-                        {% elif part.type and part.type == 'media_placeholder' %}
-                            <div class="media-placeholder" 
-                                data-chat-id="{{ part.chat_id }}" 
-                                data-message-id="{{ part.message_id }}">
-                                <div class="placeholder-spinner"></div>
-                            </div>
+    <div class="call-banner" id="call-banner" hidden>
+        <span class="call-banner-dot"></span>
+        <svg class="call-banner-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
+            <path fill="currentColor" d="M6.6 10.8c1.4 2.8 3.8 5.1 6.6 6.6l2.2-2.2c.3-.3.7-.4 1-.2 1.2.4 2.4.6 3.7.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1-9.4 0-17-7.6-17-17 0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.3.2 2.5.6 3.7.1.4 0 .7-.2 1l-2.4 2.1z"/>
+        </svg>
+        <span class="call-banner-label" id="call-banner-label">На связи</span>
+        <span class="call-banner-timer" id="call-banner-timer">0:00</span>
+        <span class="call-banner-info" id="call-banner-info"></span>
+        <button type="button" class="btn btn-sm btn-danger" id="call-discard-btn">Отбой</button>
+    </div>
 
-                        {% elif part.image_base64 %}
-                            <img src="data:{{ part.mime_type }};base64,{{ part.image_base64 }}"
-                                alt="Изображение из чата"
-                                style="max-width: 100%; border-radius: 12px; margin-top: 8px;">
-                        
-                        {% elif part.video_base64 and part.mime_type == 'video/mp4' %}
-                            <video controls loop autoplay muted
-                                style="max-width: 100%; border-radius: 12px; margin-top: 8px;">
-                                <source src="data:{{ part.mime_type }};base64,{{ part.video_base64 }}" type="{{ part.mime_type }}">
-                                Ваш браузер не поддерживает тэг video.
-                            </video>
-                        
-                        {% elif part.audio_base64 and part.mime_type in ['audio/mpeg', 'audio/ogg'] %}
-                             <audio controls>
-                                 <source src="data:{{ part.mime_type }};base64,{{ part.audio_base64 }}" type="{{ part.mime_type }}">
-                                 Ваш браузер не поддерживает аудио-элемент.
-                             </audio>
-
-                        {% elif part.file_base64 and part.mime_type == 'application/pdf' %}
-                             <a href="data:{{ part.mime_type }};base64,{{ part.file_base64 }}" target="_blank" class="pdf-attachment">
-                                 <span class="pdf-icon">📄</span>
-                                 <div class="pdf-info">
-                                     <strong>PDF Документ</strong>
-                                     <small>Нажмите, чтобы открыть в новой вкладке</small>
-                                 </div>
-                             </a>
-                        {% endif %}
-
-                    {% endfor %}
-                </div>
-            {% endfor %}
-        {% else %}
-            {% if not history_error %}
-            <p style="text-align: center; color: var(--secondary-color); padding: 20px;">История сообщений пуста.</p>
-            {% endif %}
+    <div class="chat-scroll" id="chat-scroll">
+        {% if history_error %}
+            <div class="alert alert-error">{{ history_error }}</div>
         {% endif %}
-    </div>
-</div>
-
-
-<div class="content-card">
-    <div class="generation-header">
-        <h2>Управление персонажем</h2>
+        {% include '_messages.html' %}
     </div>
 
-    {% if generation_error %}
-        <div class="alert alert-error">{{ generation_error }}</div>
-    {% endif %}
-
-    <div>
-<div class="character-management-section">
-            <h4>1. Выбор и создание персонажа</h4>
-            <div class="character-management">
-                <div class="character-selector">
-                    <form action="{{ url_for('set_active_character', chat_id=chat_id) }}" method="POST" id="character-select-form">
-                        <label for="character_id">Активный персонаж:</label>
-                        <select name="character_id" id="character_id" onchange="this.form.submit()">
-                            <option value="" disabled {{ 'selected' if not active_character_id }}>-- Выберите персонажа --</option>
-                            {% for char_id, char_data in all_characters.items() %}
-                            <option value="{{ char_id }}" {{ 'selected' if char_id == active_character_id }}>{{ char_data.name }}</option>
-                            {% endfor %}
-                        </select>
-                    </form>
-                </div>
-                <div class="character-creator">
-                    <form action="{{ url_for('create_character') }}" method="POST">
-                        <input type="hidden" name="chat_id" value="{{ chat_id }}">
-                        <input type="text" name="new_character_name" placeholder="Имя нового персонажа" required>
-                        <button type="submit" class="button-success">✨ Создать</button>
-                    </form>
-                </div>
-            </div>
+    <div class="scattered-view" id="scattered-view" hidden>
+        <div class="scattered-view-empty" id="scattered-view-empty">
+            Разрозненный режим ждёт первого сообщения в личку.
         </div>
-
-        {% if active_character_id and active_character_data %}
-        <div class="character-editor-section">
-            <h4>2. Редактор персонажа: "{{ active_character_data.name }}"</h4>
-            <form action="{{ url_for('save_character', character_id=active_character_id, chat_id=chat_id) }}" method="POST" id="character-data-form">
-                <div class="form-group"><label>Имя персонажа:</label><input type="text" name="character_name" value="{{ active_character_data.name }}"></div>
-                <div class="form-group"><label>👤 Личность персонажа:</label><textarea name="personality_prompt" class="prompt-field personality-field" rows="5">{{ active_character_data.personality_prompt }}</textarea></div>
-                <div class="form-group">
-                    <label>💬 Контекст этого чата (для AI):</label>
-                    <textarea name="chat_context_prompt" class="prompt-field context-field" rows="4">{{ chat_settings.get('chat_context_prompt', '') }}</textarea>
-                </div>
-                <div class="form-group"><label>🧠 Память персонажа (можно редактировать):</label><textarea name="memory_prompt" class="prompt-field memory-field" rows="6">{{ active_character_data.memory_prompt }}</textarea></div>
-                <div class="form-group"><label>🛠️ Системные команды:</label><textarea name="system_commands_prompt" class="prompt-field system-field" rows="4">{{ active_character_data.system_commands_prompt }}</textarea></div>
-                <div class="form-group"><label>⚙️ Промпт для обновления памяти:</label><textarea name="memory_update_prompt" class="prompt-field memory-update-field" rows="5">{{ active_character_data.memory_update_prompt }}</textarea></div>
-                <button type="submit" class="button-save-character">Сохранить все данные персонажа</button>
-            </form>
-        </div>
-
-        <div class="character-actions-section">
-            <h4>3. Действия в чате</h4>
-            <div class="character-actions">
-                
-                <form action="{{ url_for('generate_reply', chat_id=chat_id) }}" method="post" id="generate-form-character">
-                    <input type="hidden" name="history_limit" value="{{ current_limit }}">
-                    <div class="form-group">
-                        <label for="model_name_char">🤖 Модель Gemini для ответа:</label>
-                        <input type="text" name="model_name" id="model_name_char" value="{{ active_character_data.advanced_settings.get('model_name') or default_model_name }}" required>
-                    </div>
-                    
-                    <button type="submit" class="generate-button">Сгенерировать ответ <span class="loading-spinner"></span></button>
-                </form>
-                <form action="{{ url_for('update_memory_route', chat_id=chat_id) }}" method="POST">
-                     <button type="submit" class="button-secondary" onclick="return confirm('Это действие проанализирует последние сообщения и добавит их суть в память персонажа. Продолжить?');">✍️ Добавить в память</button>
-                </form>
-            </div>
-        </div>
-        
-        {% else %}
-            <p class="settings-description" style="text-align: center; margin-top: 20px;">Пожалуйста, выберите или создайте персонажа, чтобы продолжить.</p>
-        {% endif %}
+        <div class="scattered-view-grid" id="scattered-view-grid"></div>
     </div>
-</div>
 
-<div class="content-card">
-    <div class="sticker-controls">
-        <div class="sticker-controls-header">
-            <h3>Управление стикерами</h3>
-            <button type="button" id="open-sticker-manager-btn">Открыть менеджер</button>
-        </div>
-        <p class="settings-description" style="margin-top: 1rem;">
-            Настройки стикеров применяются <strong>для активного персонажа</strong>.
-        </p>
+    <div class="typing-row" id="typing-row">
+        <div class="typing"><i></i><i></i><i></i></div>
     </div>
-</div>
 
-<div class="content-card">
-    <details class="advanced-settings-details">
-        <summary><span class="summary-title"><span class="summary-icon">⚙️</span> Продвинутые настройки персонажа в этом чате</span></summary>
-        <div class="settings-content-wrapper">
-             <p class="settings-description">
-                Эти настройки применяются для персонажа <strong>"{{ active_character_data.name if active_character_data else '...'}}"</strong> только в этом чате.
-                <br>Они переопределяют его настройки по умолчанию.
-            </p>
-            <form action="{{ url_for('save_chat_settings_route', chat_id=chat_id) }}" method="post" id="advanced-settings-form">
-                <h4>Настройки обработки медиа</h4>
-                <p class="settings-description" style="font-size: 0.9em; text-align: left; padding-bottom: 10px; margin-bottom: 15px; border-bottom: none;">
-                    Отключите галочки, чтобы вместо медиа-файлов в историю для нейросети подставлялась текстовая заглушка (например, "[Изображение]").
-                    Это помогает экономить токены и избегать обработки ненужного контента.
-                </p>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label class="checkbox-label">
-                            <input type="checkbox" name="can_see_photos" id="can_see_photos" value="true" {% if chat_settings.get('can_see_photos', True) %}checked{% endif %}>
-                            Может видеть фото
-                        </label>
-                    </div>
-                    <div class="form-group">
-                        <label class="checkbox-label">
-                            <input type="checkbox" name="can_see_videos" id="can_see_videos" value="true" {% if chat_settings.get('can_see_videos', True) %}checked{% endif %}>
-                             Может видеть видео и кружочки
-                        </label>
-                    </div>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label class="checkbox-label">
-                            <input type="checkbox" name="can_see_audio" id="can_see_audio" value="true" {% if chat_settings.get('can_see_audio', True) %}checked{% endif %}>
-                            Может "слышать" аудио и голосовые
-                        </label>
-                    </div>
-                    <div class="form-group">
-                        <label class="checkbox-label">
-                            <input type="checkbox" name="can_see_files_pdf" id="can_see_files_pdf" value="true" {% if chat_settings.get('can_see_files_pdf', True) %}checked{% endif %}>
-                            Может читать файлы (PDF)
-                        </label>
-                    </div>
-                    <div class="form-group">
-                        <label class="checkbox-label">
-                            <input type="checkbox" name="ignore_all_media" value="true" {% if chat_settings.get('ignore_all_media', False) %}checked{% endif %}>
-                            Полностью игнорировать все медиа (пустота)
-                        </label>
-                        <small>Если включено, фото, видео и файлы будут заменены на пустоту, а не на заглушку "[Медиа]".</small>
-                    </div>
-                </div>
-                <h4>Настройки памяти</h4>
-                <div class="form-group">
-                    <label class="checkbox-label">
-                        <input type="checkbox" name="enable_auto_memory" value="true" {% if chat_settings.get('enable_auto_memory', True) %}checked{% endif %}>
-                        Включить автоматическое обновление памяти
-                    </label>
-                    <small>Если включено, память персонажа будет автоматически пополняться в авто-режиме.</small>
-                </div>
-                <h4>Настройки Авто-режима</h4>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="auto_mode_check_interval">Интервал проверки (сек)</label>
-                        <input type="number" step="0.1" name="auto_mode_check_interval" id="auto_mode_check_interval" value="{{ chat_settings.auto_mode_check_interval }}" required>
-                        <small>Как часто бот ищет новые сообщения.</small>
-                    </div>
-                    <div class="form-group">
-                        <label for="auto_mode_initial_wait">Пауза после ответа (сек)</label>
-                        <input type="number" step="0.1" name="auto_mode_initial_wait" id="auto_mode_initial_wait" value="{{ chat_settings.auto_mode_initial_wait }}" required>
-                        <small>Сколько ждать, давая собеседнику дописать.</small>
-                    </div>
-                </div>
-                 <div class="form-group">
-                    <label for="auto_mode_no_reply_timeout">Таймаут молчания (мин)</label>
-                    <input type="number" step="0.1" name="auto_mode_no_reply_timeout" id="auto_mode_no_reply_timeout" value="{{ chat_settings.auto_mode_no_reply_timeout }}" required>
-                    <small>Через сколько минут молчания написать самому.</small>
-                </div>
-                <div class="form-group">
-                    <label for="auto_mode_no_reply_suffix">Промпт для напоминания о себе</label>
-                    <textarea name="auto_mode_no_reply_suffix" id="auto_mode_no_reply_suffix" rows="2">{{ chat_settings.auto_mode_no_reply_suffix }}</textarea>
-                    <small>Добавляется к промпту при срабатывании таймаута.</small>
-                </div>
-
-                <h4>Настройки генерации Gemini</h4>
-                <div class="form-group">
-                    <label for="model_name_advanced">Модель для персонажа</label>
-                    <input type="text" name="model_name_advanced" id="model_name_advanced" value="{{ chat_settings.get('model_name', '') }}">
-                    <small>Если указана, будет использоваться эта модель. Сохраняется для персонажа. Оставьте пустым, чтобы использовать модель из основного поля ввода.</small>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label class="checkbox-label">
-                            <input type="checkbox" name="enable_google_search" value="true" {% if chat_settings.get('enable_google_search') %}checked{% endif %}>
-                            Включить поиск Google
-                        </label>
-                        <small>Разрешает модели искать информацию в Google.</small>
-                    </div>
-                    <div class="form-group">
-                        <label class="checkbox-label">
-                            <input type="checkbox" name="enable_thinking" value="true" {% if chat_settings.get('enable_thinking') %}checked{% endif %}>
-                            Включить "Размышление" (Thinking)
-                        </label>
-                        <small>Для моделей 2.5 Pro/Flash. Улучшает качество ответов.</small>
-                    </div>
-                </div>
-
-                <h4>Настройки симуляции и отправки</h4>
-                 <div class="form-group">
-                    <label for="num_messages_to_fetch">Количество сообщений для контекста</label>
-                    <input type="number" name="num_messages_to_fetch" id="num_messages_to_fetch" value="{{ chat_settings.num_messages_to_fetch }}" required>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="sticker_choosing_delay_min">Мин. пауза для стикера (с)</label>
-                        <input type="number" step="0.1" name="sticker_choosing_delay_min" id="sticker_choosing_delay_min" value="{{ chat_settings.sticker_choosing_delay_min }}" required>
-                    </div>
-                    <div class="form-group">
-                        <label for="sticker_choosing_delay_max">Макс. пауза для стикера (с)</label>
-                        <input type="number" step="0.1" name="sticker_choosing_delay_max" id="sticker_choosing_delay_max" value="{{ chat_settings.sticker_choosing_delay_max }}" required>
-                    </div>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="base_thinking_delay_s_min">Мин. пауза до печати (с)</label>
-                        <input type="number" step="0.1" name="base_thinking_delay_s_min" id="base_thinking_delay_s_min" value="{{ chat_settings.base_thinking_delay_s_min }}" required>
-                    </div>
-                    <div class="form-group">
-                        <label for="base_thinking_delay_s_max">Макс. пауза до печати (с)</label>
-                        <input type="number" step="0.1" name="base_thinking_delay_s_max" id="base_thinking_delay_s_max" value="{{ chat_settings.base_thinking_delay_s_max }}" required>
-                    </div>
-                </div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="typing_delay_ms_min">Скорость печати (мс/симв)</label>
-                        <input type="number" step="1" name="typing_delay_ms_min" id="typing_delay_ms_min" value="{{ chat_settings.typing_delay_ms_min }}" required>
-                        <small>От (меньше = быстрее)</small>
-                    </div>
-                    <div class="form-group">
-                        <label for="typing_delay_ms_max">Скорость печати (мс/симв)</label>
-                        <input type="number" step="1" name="typing_delay_ms_max" id="typing_delay_ms_max" value="{{ chat_settings.typing_delay_ms_max }}" required>
-                        <small>До (больше = медленнее)</small>
-                    </div>
-                </div>
-                 <div class="form-group">
-                    <label for="max_typing_duration_s">Макс. длительность печати (сек)</label>
-                    <input type="number" step="0.5" name="max_typing_duration_s" id="max_typing_duration_s" value="{{ chat_settings.max_typing_duration_s }}" required>
-                    <small>Ограничение, чтобы симуляция не длилась вечно.</small>
-                </div>
-                <h4>Настройки симуляции опечаток</h4>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="substitution_chance">Вероятность замены символа</label>
-                        <input type="number" step="0.0001" min="0" max="1" name="substitution_chance" id="substitution_chance" value="{{ chat_settings.get('substitution_chance', 0.005) }}" required>
-                        <small>Шанс замены буквы на соседнюю. Дефолт: 0.005</small>
-                    </div>
-                    <div class="form-group">
-                        <label for="transposition_chance">Вероятность перестановки</label>
-                        <input type="number" step="0.0001" min="0" max="1" name="transposition_chance" id="transposition_chance" value="{{ chat_settings.get('transposition_chance', 0.005) }}" required>
-                        <small>Шанс перестановки двух соседних букв. Дефолт: 0.005</small>
-                    </div>
-                </div>
-                 <div class="form-group">
-                    <label for="skip_chance">Вероятность пропуска символа</label>
-                    <input type="number" step="0.0001" min="0" max="1" name="skip_chance" id="skip_chance" value="{{ chat_settings.get('skip_chance', 0.002) }}" required>
-                    <small>Шанс случайного удаления буквы или цифры. Дефолт: 0.002</small>
-                </div>
-                <div class="form-group">
-                    <label for="lower_chance">Шанс строчной буквы после точки</label>
-                    <input type="number" step="0.01" min="0" max="1" name="lower_chance" id="lower_chance" value="{{ chat_settings.get('lower_chance', 0.01) }}" required>
-                    <small>Вероятность "забыть" Shift после точки. Дефолт: 0.01</small>
-                </div>
-
-                <h4>Настройки симуляции "потери слов"</h4>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="word_loss_chance">Шанс "потерять" слово</label>
-                        <input type="number" step="0.01" min="0" max="1" name="word_loss_chance" id="word_loss_chance" value="{{ chat_settings.get('word_loss_chance', 0.0) }}" required>
-                        <small>Вероятность того, что бот "забудет" написать слово и исправит сообщение. Дефолт: 0.0</small>
-                    </div>
-                    <div class="form-group">
-                        <label for="max_lost_words">Макс. число потерянных слов</label>
-                        <input type="number" step="1" min="1" max="5" name="max_lost_words" id="max_lost_words" value="{{ chat_settings.get('max_lost_words', 1) }}" required>
-                        <small>Максимальное количество слов, которое может быть "потеряно" за раз. Дефолт: 1</small>
-                    </div>
-                </div>
-                
-                <div class="settings-actions">
-                    <button type="submit"
-                            formaction="{{ url_for('reset_chat_settings_route', chat_id=chat_id) }}"
-                            formmethod="post"
-                            class="button-secondary"
-                            onclick="return confirm('Вы уверены, что хотите сбросить локальные настройки этого персонажа в этом чате к его настройкам по умолчанию?');"
-                            style="margin-right: auto;">Сбросить для этого чата</button>
-                    <button type="submit" name="save_action" value="save_for_chat_and_default" class="button-secondary">Сохранить для чата и по умолчанию</button>
-                    <button type="submit" name="save_action" value="save_for_chat" form="advanced-settings-form">Сохранить для этого чата</button>
-                </div>
-            </form>
+    <div class="composer">
+        <div class="composer-row">
+            <textarea id="reply-text" rows="2"
+                      placeholder="Нажмите «Сгенерировать» или напишите ответ сами"></textarea>
+            <button type="button" class="btn btn-primary" id="generate-btn">
+                <span id="generate-label">Сгенерировать</span>
+            </button>
+            <button type="button" class="btn" id="send-btn" disabled>Отправить</button>
+            <button type="button" class="btn" id="schedule-btn" title="Отложенная отправка">Отложить<span class="schedule-count" id="schedule-count" hidden></span></button>
         </div>
+        <div class="composer-hint">
+            Ctrl+Enter - отправить. Команды <code>{split}</code>, <code>answer(id)</code>,
+            <code>react(id)[…]</code>, <code>sticker(имя)</code>, <code>image(имя)</code> разбираются при отправке.
+            Текст и картинки отправляются вместе; до 9 картинок - один альбом с подписью.
+        </div>
+    </div>
+</section>
+
+<section class="auto-activity" id="auto-activity" hidden aria-label="Журнал авто-режима">
+    <div class="activity-heading">
+        <h3>Журнал авто-режима</h3>
+        <span id="activity-mode"></span>
+    </div>
+    <div class="activity-now">
+        <span id="activity-current" aria-live="polite">Ожидаю события…</span>
+        <span id="activity-timer" class="activity-timer"></span>
+    </div>
+    <progress id="activity-progress" max="1" value="0" hidden aria-label="Задержка отправки"></progress>
+    <pre id="activity-part" class="activity-text" hidden></pre>
+    <details id="activity-response-details" hidden open>
+        <summary>Полученный ответ <span id="activity-response-model"></span></summary>
+        <pre id="activity-response" class="activity-text"></pre>
     </details>
-</div>
+    <details open>
+        <summary>Последние события</summary>
+        <div id="activity-log" class="activity-log"></div>
+    </details>
+    <div class="activity-note">Последние 80 событий. Журнал хранится до перезапуска приложения.</div>
+</section>
 
-
-<div class="content-card">
-    <h2>Авто-режим</h2>
-    <div class="auto-mode-controls">
-        {% if auto_mode_status == 'active' %}
-            <p style="color: var(--success-text); font-weight: 600;">Авто-режим <strong>активен</strong>.</p>
-            <form action="{{ url_for('stop_auto_mode', chat_id=chat_id) }}" method="post" style="display: inline;">
-                <button type="submit">Остановить авто-режим</button>
-            </form>
-        {% elif auto_mode_status == 'stopping' %}
-            <p style="color: var(--warning-text); font-weight: 600;">Авто-режим <strong>останавливается...</strong></p>
-            <button type="button" disabled>Остановить авто-режим</button>
-        {% else %}
-             <p>Авто-режим <strong>неактивен</strong>.</p>
-             <form action="{{ url_for('start_auto_mode', chat_id=chat_id) }}" method="post" style="display: inline;">
-                 <button type="submit" style="background-color: #4CAF50; color: white;">Включить авто-режим</button>
-             </form>
-        {% endif %}
-    </div>
-    <small style="display: block; margin-top: 10px;">Авто-режим будет проверять новые сообщения, генерировать и отправлять ответы согласно правилам активного персонажа.</small>
-</div>
-
-
-<div id="generated-reply-container" class="content-card generated-reply-section" style="display: none;"> <!-- Изначально скрыт -->
-    <h2>Сгенерированный ответ:</h2>
-    <form action="{{ url_for('send_reply', chat_id=chat_id) }}" method="post">
-        <div class="form-group">
-            <textarea name="message_to_send" id="generated-reply-textarea" rows="6" required></textarea> <!-- Добавлен ID -->
+{# =========== ПАНЕЛЬ УПРАВЛЕНИЯ =========== #}
+<section class="controls">
+    {% if not active_character_id %}
+        <div class="alert alert-warning">
+            Пока персонаж не выбран, генерация недоступна. Выберите его ниже или создайте нового.
         </div>
-        <button type="submit">Отправить в Telegram</button>
-    </form>
-</div>
+    {% endif %}
 
-<div class="back-link-container"> 
-    <a href="{{ url_for('index') }}">← Назад к выбору чата</a> 
-</div>
+    <div class="controls-grid controls-chat" id="controls">
+        <div class="col">
+            <h3 class="col-title">Персонаж</h3>
+            <select id="character-select">
+                <option value="" disabled {{ 'selected' if not active_character_id }}>- выберите -</option>
+                {% for char_id, char_data in all_characters.items() %}
+                    <option value="{{ char_id }}" {{ 'selected' if char_id == active_character_id }}>{{ char_data.name }}</option>
+                {% endfor %}
+            </select>
+            <div class="btn-row">
+                {% if active_character_id and active_character_data %}
+                    <button type="button" class="btn btn-sm" id="open-character">Редактировать</button>
+                    <button type="button" class="btn btn-sm" id="open-copy-character">Копия</button>
+                {% endif %}
+                <button type="button" class="btn btn-sm" id="open-new-character">Новый</button>
+            </div>
+        </div>
 
+        <div class="col">
+            <h3 class="col-title">
+                Модель
+                <span class="col-title-aside" id="keys-badge" title="Доступные ключи API"></span>
+            </h3>
+            <div class="seg" id="provider-seg" role="tablist" aria-label="Поставщик API">
+                <button type="button" data-provider="gemini" class="active">Gemini</button>
+                <button type="button" data-provider="openai">OpenAI</button>
+            </div>
+            <div class="combo" id="model-combo">
+                <input type="text" class="combo-input" id="model-input" autocomplete="off"
+                       placeholder="Введите или выберите модель"
+                       value="{{ chat_settings.get('model_name') or default_model_name }}">
+                <button type="button" class="combo-toggle" id="model-toggle" aria-label="Показать список">▾</button>
+                <div class="combo-list" id="model-list"></div>
+            </div>
+            <div class="field-hint" id="model-price"></div>
+            <div class="field-hint">Цены: вход / выход за 1 млн токенов, Standard API, обычный контекст. У моделей с Free Tier указана цена платного тарифа.</div>
+            <div class="field-hint" id="openai-budget" aria-live="polite"></div>
+            <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="open-keys">Ключи API</button>
+                <button type="button" class="btn btn-sm" data-open-gemini-limits>Лимиты Gemini</button>
+            </div>
+        </div>
+
+        <div class="col">
+            <h3 class="col-title">Пресеты</h3>
+            <div class="preset-row">
+                {% for preset in presets %}
+                    <button type="button" class="preset" data-preset="{{ preset.id }}"
+                            title="{{ preset.description }}">{{ preset.name }}</button>
+                {% endfor %}
+            </div>
+            <div class="field-hint">Пресет меняет только свои настройки.</div>
+        </div>
+
+        <div class="col">
+            <h3 class="col-title">Ещё</h3>
+            <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="open-settings">Настройки чата</button>
+                <button type="button" class="btn btn-sm" id="open-stickers">Стикеры</button>
+                <button type="button" class="btn btn-sm" id="open-images">Картинки</button>
+                <button type="button" class="btn btn-sm" id="update-memory">Записать в память</button>
+            </div>
+        </div>
+    </div>
+</section>
+
+{% include '_settings_modal.html' %}
+{% include '_character_modal.html' %}
 {% include '_sticker_manager.html' %}
+{% include '_image_manager.html' %}
+{% include '_keys_modal.html' %}
+{% include '_export_modal.html' %}
+{% include '_schedule_modal.html' %}
+{% include '_voice_workshop.html' %}
+{% endblock %}
 
+{% block scripts %}
 <script>
-    function fetchMediaPlaceholders() {
-        const placeholders = document.querySelectorAll('.media-placeholder');
-        
-        placeholders.forEach(async (placeholder) => {
-            const chatId = placeholder.dataset.chatId;
-            const messageId = placeholder.dataset.messageId;
-            const url = `/media/${chatId}/${messageId}`;
-
-            try {
-                const response = await fetch(url);
-                if (!response.ok) {
-                    throw new Error(`Ошибка сети: ${response.statusText}`);
-                }
-                const data = await response.json();
-
-                if (data.status === 'success' && data.parts) {
-                    let htmlContent = '';
-                    data.parts.forEach(part => {
-                        if (part.image_base64) {
-                            htmlContent += `<img src="data:${part.mime_type};base64,${part.image_base64}" alt="Изображение из чата" style="max-width: 100%; border-radius: 12px; margin-top: 8px;">`;
-                        } else if (part.video_base64) {
-                            htmlContent += `<video controls loop autoplay muted style="max-width: 100%; border-radius: 12px; margin-top: 8px;"><source src="data:${part.mime_type};base64,${part.video_base64}" type="${part.mime_type}">Ваш браузер не поддерживает тэг video.</video>`;
-                        } else if (part.audio_base64) {
-                            htmlContent += `<audio controls><source src="data:${part.mime_type};base64,${part.audio_base64}" type="${part.mime_type}">Ваш браузер не поддерживает аудио-элемент.</audio>`;
-                        } else if (part.file_base64 && part.mime_type === 'application/pdf') {
-                            htmlContent += `<a href="data:${part.mime_type};base64,${part.file_base64}" target="_blank" class="pdf-attachment"><span class="pdf-icon">📄</span><div class="pdf-info"><strong>PDF Документ</strong><small>Нажмите, чтобы открыть</small></div></a>`;
-                        }
-                    });
-                    placeholder.innerHTML = htmlContent;
-                    placeholder.classList.remove('media-placeholder');
-                } else {
-                    throw new Error(data.message || 'Некорректный ответ от сервера');
-                }
-            } catch (error) {
-                console.error(`Ошибка загрузки медиа для ${messageId}:`, error);
-                placeholder.innerHTML = `<span style="color: var(--error-text); font-size: 0.9em;">Ошибка загрузки медиа</span>`;
-            }
-        });
-    }
-
-    function handleAjaxGeneration() {
-        const generateForm = document.getElementById('generate-form-character');
-        if (!generateForm) return;
-
-        const generateButton = generateForm.querySelector('.generate-button');
-        const spinner = generateButton.querySelector('.loading-spinner');
-        const replyContainer = document.getElementById('generated-reply-container');
-        const replyTextarea = document.getElementById('generated-reply-textarea');
-
-        generateForm.addEventListener('submit', function(event) {
-            
-            event.preventDefault();
-
-            
-            generateButton.disabled = true;
-            spinner.style.display = 'inline-block';
-            replyContainer.style.display = 'none'; 
-            replyTextarea.value = '';
-            
-            
-            const oldError = document.getElementById('generation-error-dynamic');
-            if (oldError) oldError.remove();
-
-            
-            fetch(generateForm.action, {
-                method: 'POST',
-                body: new FormData(generateForm)
-            })
-            .then(response => {
-                if (!response.ok) {
-                    
-                    return response.json().then(errData => {
-                        throw new Error(errData.message || `Ошибка сервера: ${response.statusText}`);
-                    });
-                }
-                return response.json(); 
-            })
-            .then(data => {
-                
-                if (data.status === 'success') {
-                    replyTextarea.value = data.reply;
-                    replyContainer.style.display = 'block'; 
-                } else {
-                    
-                    throw new Error(data.message || 'Произошла неизвестная ошибка.');
-                }
-            })
-            .catch(error => {
-                
-                console.error('Ошибка при генерации ответа:', error);
-                
-                const errorDiv = document.createElement('div');
-                errorDiv.className = 'alert alert-error';
-                errorDiv.id = 'generation-error-dynamic';
-                errorDiv.textContent = error.message;
-                generateForm.insertAdjacentElement('afterend', errorDiv);
-            })
-            .finally(() => {
-             
-                generateButton.disabled = false;
-                spinner.style.display = 'none';
-            });
-        });
-    }
-    function handleStickerCopy() {
-        const copyBtn = document.getElementById('copy-sticker-prompt-btn');
-        if (!copyBtn) return;
-
-        const stickerPromptText = copyBtn.dataset.stickerPrompt;
-        
-        if (!stickerPromptText || stickerPromptText.trim() === '') {
-            copyBtn.disabled = true;
-            copyBtn.title = "Нет активных стикеров для создания промпта";
-            return; 
+    window.CHAT = {
+        id: {{ chat_id }},
+        hasCharacter: {{ 'true' if active_character_id else 'false' }},
+        characterId: {{ (active_character_id or '')|tojson }},
+        defaultModel: {{ (default_model_name or '')|tojson }},
+        autoStatus: {{ auto_mode_status|tojson }},
+        scattered: {{ scattered|tojson }},
+        urls: {
+            history:     "{{ url_for('history_fragment', chat_id=chat_id) }}",
+            events:      "{{ url_for('events_stream', chat_id=chat_id, also_chat_id=auto_control_chat_id if auto_control_chat_id != chat_id else None) }}",
+            generate:    "{{ url_for('generate_reply', chat_id=chat_id) }}",
+            send:        "{{ url_for('send_reply', chat_id=chat_id) }}",
+            startAuto:   "{{ url_for('start_auto_mode', chat_id=auto_control_chat_id) }}",
+            stopAuto:    "{{ url_for('stop_auto_mode', chat_id=auto_control_chat_id) }}",
+            scheduled:   "{{ url_for('scheduled_list_route', chat_id=chat_id) }}",
+            autoStatus:  "{{ url_for('auto_mode_status', chat_id=auto_control_chat_id) }}",
+            activity:    "{{ url_for('auto_activity_route', chat_id=auto_control_chat_id) }}",
+            chatPageTemplate: {{ url_for('chat_page', chat_id=987654321)|tojson }},
+            models:      "{{ url_for('list_models_route') }}",
+            budget:      "{{ url_for('openai_budget_route') }}",
+            saveSettings:"{{ url_for('save_chat_settings_route', chat_id=chat_id) }}",
+            scatteredSave:"{{ url_for('scattered_save_route', chat_id=chat_id) }}",
+            scatteredStatus:"{{ url_for('scattered_status_route') }}",
+            scatteredActive:"{{ url_for('scattered_active_history_route') }}",
+            resetSettings:"{{ url_for('reset_chat_settings_route', chat_id=chat_id) }}",
+            applyPreset: "{{ url_for('apply_preset_route', chat_id=chat_id) }}",
+            setModel:    "{{ url_for('set_chat_model_route', chat_id=chat_id) }}",
+            setCharacter:"{{ url_for('set_active_character', chat_id=chat_id) }}",
+            createCharacter:"{{ url_for('create_character') }}",
+            draftDefaults:"{{ url_for('character_draft_defaults', chat_id=chat_id) }}",
+            draftCharacter:"{{ url_for('character_draft', chat_id=chat_id) }}",
+            {% if active_character_id %}
+            saveCharacter:"{{ url_for('save_character', character_id=active_character_id, chat_id=chat_id) }}",
+            copyCharacter:"{{ url_for('copy_character', character_id=active_character_id) }}",
+            deleteCharacter:"{{ url_for('delete_character', character_id=active_character_id) }}",
+            {% endif %}
+            updateMemory:"{{ url_for('update_memory_route', chat_id=chat_id) }}",
+            callsAvailability:"{{ url_for('calls_availability') }}",
+            callsVoices:"{{ url_for('calls_voices') }}",
+            callsVoiceSampleTpl:"{{ url_for('calls_voice_sample', voice='__VOICE__') }}",
+            callsLiveModels:"{{ url_for('calls_live_models') }}",
+            voiceModels:"{{ url_for('voice_models') }}",
+            voicesCustom:"{{ url_for('voices_custom') }}",
+            voicesSync:"{{ url_for('voices_sync') }}",
+            voicesDesign:"{{ url_for('voices_design') }}",
+            voicesClone:"{{ url_for('voices_clone') }}",
+            voicesLibrary:"{{ url_for('voices_library') }}",
+            voicesDraft:"{{ url_for('voices_draft', chat_id=chat_id) }}",
+            voiceSampleTpl:"{{ url_for('voices_sample', voice_id='__VOICE__') }}",
+            voiceDeleteTpl:"{{ url_for('voices_delete', voice_id='__VOICE__') }}",
+            callsState:"{{ url_for('calls_state', chat_id=chat_id) }}",
+            callsStart:"{{ url_for('calls_start', chat_id=chat_id) }}",
+            callsDiscard:"{{ url_for('calls_discard', chat_id=chat_id) }}",
+            callsTranscriptTpl:"{{ url_for('calls_transcript', call_id=987654321) }}",
+            stickers:    "{{ url_for('update_sticker_status', chat_id=chat_id) }}",
+            quarantine:  "{{ url_for('list_quarantine_route') }}",
+            quarantineDecide: "{{ url_for('quarantine_decision_route') }}",
+            findStickers: "{{ url_for('find_stickers_in_chat_route', chat_id=chat_id) }}",
+            describeFromChat: "{{ url_for('describe_from_chat_route', chat_id=chat_id) }}",
+            stickerDescriberPrompt: "{{ url_for('sticker_describer_prompt_route') }}",
+            stickerPrompt: "{{ url_for('sticker_prompt_route', chat_id=chat_id) }}",
+            images:      "{{ url_for('update_image_status_route', chat_id=chat_id) }}",
+            imageDescribe: "{{ url_for('describe_image_route') }}",
+            imagePrompt: "{{ url_for('image_prompt_route', chat_id=chat_id) }}",
+            export:      "{{ url_for('export_chat_route', chat_id=chat_id) }}",
+            media:       "/media/{{ chat_id }}/"
         }
-        
-        copyBtn.addEventListener('click', () => {
-             navigator.clipboard.writeText(stickerPromptText).then(() => {
-                const originalText = copyBtn.textContent;
-                copyBtn.textContent = '✅ Скопировано!';
-                copyBtn.disabled = true;
-                setTimeout(() => {
-                    copyBtn.textContent = originalText;
-                    copyBtn.disabled = false;
-                }, 2000);
-            }).catch(err => {
-                console.error('Ошибка копирования: ', err);
-                const originalText = copyBtn.textContent;
-                copyBtn.textContent = '❌ Ошибка!';
-                copyBtn.disabled = true;
-                setTimeout(() => {
-                    copyBtn.textContent = originalText;
-                    copyBtn.disabled = false;
-                }, 2500);
-            });
-        });
-    }
-    
-    function setupLoadingSpinners() {
-        const generateButtons = document.querySelectorAll('.generate-button');
-        
-        generateButtons.forEach(button => {
-            const form = button.closest('form');
-            if (form) {
-                form.addEventListener('submit', function() {
-                    button.disabled = true;
-                });
-            }
-        });
-    }
-
-document.addEventListener('DOMContentLoaded', (event) => {
-        handleStickerCopy();
-        setupLoadingSpinners();
-        handleAjaxGeneration();
-        fetchMediaPlaceholders();
-        
-        const stickerModal = document.getElementById('sticker-manager-modal');
-        if (!stickerModal) return;
-
-        const openStickerModalBtn = document.getElementById('open-sticker-manager-btn');
-        const closeStickerModalBtn = document.getElementById('close-sticker-manager-btn');
-        const enableAllBtn = document.getElementById('enable-all-stickers-btn');
-        const disableAllBtn = document.getElementById('disable-all-stickers-btn');
-        const allStickerCheckboxes = stickerModal.querySelectorAll('.sticker-checkbox');
-        const stickerSetGroups = stickerModal.querySelectorAll('.sticker-set-group');
-
-        if (openStickerModalBtn) {
-            openStickerModalBtn.addEventListener('click', () => {
-                stickerModal.style.display = 'flex';
-                document.body.style.overflow = 'hidden';
-            });
-        }
-        const closeModal = () => {
-            stickerModal.style.display = 'none';
-            document.body.style.overflow = '';
-        };
-        if (closeStickerModalBtn) {
-            closeStickerModalBtn.addEventListener('click', closeModal);
-            stickerModal.addEventListener('click', (e) => {
-                if (e.target === stickerModal) closeModal();
-            });
-        }
-
-        function updateSingleMasterCheckbox(setElement) {
-            const masterCheckbox = setElement.querySelector('.set-master-checkbox');
-            const stickerCheckboxes = setElement.querySelectorAll('.sticker-checkbox');
-
-            if (!masterCheckbox || stickerCheckboxes.length === 0) return;
-
-            const total = stickerCheckboxes.length;
-            const checkedCount = Array.from(stickerCheckboxes).filter(cb => cb.checked).length;
-
-            if (checkedCount === 0) {
-                masterCheckbox.checked = false;
-                masterCheckbox.indeterminate = false;
-            } else if (checkedCount === total) {
-                masterCheckbox.checked = true;
-                masterCheckbox.indeterminate = false;
-            } else {
-                masterCheckbox.checked = false;
-                masterCheckbox.indeterminate = true;
-            }
-        }
-
-        function updateAllMasterCheckboxes() {
-             stickerSetGroups.forEach(setElement => {
-                updateSingleMasterCheckbox(setElement);
-            });
-        }
-        
-        if (enableAllBtn) {
-            enableAllBtn.addEventListener('click', () => {
-                allStickerCheckboxes.forEach(cb => cb.checked = true);
-                updateAllMasterCheckboxes();
-            });
-        }
-        if (disableAllBtn) {
-            disableAllBtn.addEventListener('click', () => {
-                allStickerCheckboxes.forEach(cb => cb.checked = false);
-                updateAllMasterCheckboxes();
-            });
-        }
-
-        stickerSetGroups.forEach(setElement => {
-            const masterCheckbox = setElement.querySelector('.set-master-checkbox');
-            const stickerCheckboxes = setElement.querySelectorAll('.sticker-checkbox');
-
-            if (masterCheckbox && stickerCheckboxes.length > 0) {
-                masterCheckbox.addEventListener('change', () => {
-                    stickerCheckboxes.forEach(cb => {
-                        cb.checked = masterCheckbox.checked;
-                    });
-                });
-            }
-
-            stickerCheckboxes.forEach(cb => {
-                cb.addEventListener('change', () => updateSingleMasterCheckbox(setElement));
-            });
-        });
-        
-        updateAllMasterCheckboxes();
-    });
-
-    window.addEventListener('pageshow', function(event) {
-        if (event.persisted) {
-            const generateButtons = document.querySelectorAll('.generate-button');
-            generateButtons.forEach(button => {
-                if (button.disabled) {
-                    button.disabled = false;
-                }
-            });
-        }
-    });
+    };
 </script>
-
+<script src="{{ url_for('static', filename='js/auto_activity.js') }}"></script>
+<script src="{{ url_for('static', filename='js/chat.js') }}"></script>
+<script src="{{ url_for('static', filename='js/voice_workshop.js') }}"></script>
 {% endblock %}

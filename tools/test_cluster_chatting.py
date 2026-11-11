@@ -1,5 +1,13 @@
 """Оффлайн-проверки очереди, команд и перезаписи памяти кластера."""
 
+import os as _os
+import tempfile as _tempfile
+
+# Общие ключи и счётчики пользователя тесты не трогают.
+_STATE_ROOT = _tempfile.mkdtemp(prefix='teeka_tests_')
+for _name in ('AI_ROUTER_DIR', 'GEMINI_BUDGET_DIR', 'OPENAI_BUDGET_DIR'):
+    _os.environ.setdefault(_name, _os.path.join(_STATE_ROOT, _name.lower()))
+
 import asyncio
 import queue
 import tempfile
@@ -22,10 +30,16 @@ class ClusterProtocolTests(unittest.TestCase):
                          ('Ухожу  сейчас', ('ignore', -1)))
         self.assertEqual(cluster.extract_commands('ignore(15)'), ('', ('ignore', 15)))
         self.assertEqual(cluster.extract_commands('Пока ignore(навсегда)'), ('Пока', None))
-        self.assertEqual(cluster.extract_commands('щас ls(@ivan) напишу', ('ls',)),
-                         ('щас  напишу', ('ls', '@ivan')))
-        self.assertEqual(cluster.extract_commands('ls(Иван Петров)', ('exit', 'ignore')),
-                         ('', None))
+        self.assertEqual(cluster.extract_commands('ls(Иван Петров)'), ('ls(Иван Петров)', None))
+
+    def test_write_person_is_parsed_by_controller_and_ban_is_left_for_sending(self):
+        self.assertEqual(cluster.parse_root_reply('щас write_person(@ivan) напишу ban_him()'),
+                         ('щас  напишу ban_him()', ('write', ['@ivan'])))
+        self.assertEqual(cluster.parse_root_reply('просто текст'), ('просто текст', None))
+        self.assertEqual(cluster.parse_branch_reply('пока write_person(@root)'),
+                         ('пока', ('write', ['@root'])))
+        self.assertEqual(cluster.parse_branch_reply('пока exit() write_person(@x)'),
+                         ('пока', ('exit', None)))
 
     def test_resolve_group_member_prefers_exact_username_or_name(self):
         users = [
@@ -89,8 +103,9 @@ class ClusterProtocolTests(unittest.TestCase):
 
         client = Client()
         inbox = queue.Queue()
-        registry = {'group_id': -100, 'inbox': inbox, 'aliases': ['Лёха'],
-                    'own_id': 777, 'members': {}}
+        registry = {'root_id': -100, 'inbox': inbox, 'aliases': ['Лёха'],
+                    'own_id': 777, 'members': {}, 'auto_join': True, 'known': set(),
+                    'sessions': None, 'wake': None}
         dm = SimpleNamespace(chat_id=11, is_private=True,
                              message=SimpleNamespace(id=1, sender_id=11, message='Привет'))
         group = SimpleNamespace(chat_id=-100, is_private=False,
@@ -100,7 +115,7 @@ class ClusterProtocolTests(unittest.TestCase):
             asyncio.run(cluster._classify(dm, registry))
             asyncio.run(cluster._classify(group, registry))
         self.assertEqual(inbox.get()[0:2], ('dm', 11))
-        self.assertEqual(inbox.get()[0:4], ('group', -100, 2, True))
+        self.assertEqual(inbox.get()[0:4], ('root', -100, 2, True))
         self.assertEqual(client.calls, [('permissions', -100, 11), ('reply', -100, 9)])
 
     def test_dm_reply_gets_group_context_without_marking_group_read(self):
@@ -135,7 +150,8 @@ class ClusterProtocolTests(unittest.TestCase):
                           side_effect=lambda settings, model, prompt, history, *args, **kwargs:
                           (sent.append(('prompt', prompt)) or 'Привет!exit()', None, model)), \
              patch.object(cluster.key_pool, 'get_status', return_value={}):
-            success, action = cluster._reply(11, -100, 'Группа', 'c', {}, threading.Event(),
+            settings = {'cluster_dm_prompt': settings_manager.DEFAULT_CHAT_SETTINGS['cluster_dm_prompt']}
+            success, action = cluster._reply(11, -100, 'Группа', 'c', settings, threading.Event(),
                 lambda *args, **kwargs: None, send, get_formatted_history, get_chat_info,
                 wait_for_chat_send_slot, bridge)
         self.assertEqual(success, 'sent')
@@ -147,7 +163,7 @@ class ClusterProtocolTests(unittest.TestCase):
         self.assertEqual(history_calls[1]['chat_id'], -100)
         self.assertFalse(history_calls[1]['acknowledge'])
 
-    def test_group_reply_hides_ls_command_and_returns_start_action(self):
+    def test_group_reply_hides_write_person_and_returns_write_action(self):
         async def get_chat_info(chat_id): return None
         async def get_formatted_history(chat_id, limit, settings, acknowledge=True): return None
         async def wait_for_chat_send_slot(chat_id, stop_event, progress, force_refresh): return None
@@ -164,7 +180,7 @@ class ClusterProtocolTests(unittest.TestCase):
         with patch.object(character_utils, 'get_full_prompt_for_character', return_value='BASE'), \
              patch.object(cluster.model_fallbacks, 'generate',
                           side_effect=lambda settings, model, prompt, history, *args, **kwargs:
-                          (prompts.append(prompt) or 'напишу ему ls(@ivan)', None, model)), \
+                          (prompts.append(prompt) or 'напишу ему write_person(@ivan)', None, model)), \
              patch.object(cluster.key_pool, 'get_status', return_value={}):
             outcome, action = cluster._reply(
                 -100, -100, 'Группа', 'c', {}, threading.Event(),
@@ -172,9 +188,9 @@ class ClusterProtocolTests(unittest.TestCase):
                 lambda chat_id, text, **kwargs: (sent.append((chat_id, text)) or True, None),
                 get_formatted_history, get_chat_info, wait_for_chat_send_slot, bridge,
                 decision=cluster.AutoChatDecision('incoming', 1))
-        self.assertEqual((outcome, action), ('sent', ('ls', '@ivan')))
+        self.assertEqual((outcome, action), ('sent', ('write', ['@ivan'])))
         self.assertEqual(sent, [(-100, 'напишу ему')])
-        self.assertIn('ls(точное имя человека или @username)', prompts[0])
+        self.assertEqual(prompts[0], 'BASE')
 
     def test_own_latest_message_never_generates_without_silence_timeout(self):
         async def get_chat_info(chat_id):

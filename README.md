@@ -58,6 +58,16 @@ All further commands will need to be entered into a special window. Here is how 
 
     Wait for the installation of all packages to complete.
 
+3.  The program talks to neural networks through [ai_router](https://github.com/biolog-end/ai-router) - a separate library of mine that keeps the API keys and switches between keys and models when a limit runs out. It needs [gemini-budget](https://github.com/biolog-end/gemini-budget) and [openai-budget](https://github.com/biolog-end/openai-budget), and they are not in `requirements.txt`, so install all three with these commands, strictly in this order:
+
+    ```bash
+    pip install git+https://github.com/biolog-end/gemini-budget.git
+    pip install git+https://github.com/biolog-end/openai-budget.git
+    pip install git+https://github.com/biolog-end/ai-router.git
+    ```
+
+    (If you launch the program with `start.bat`, it does this by itself on the first run (￣▽￣)ゞ)
+
 ## Steps specific to this project
 ## Step 4: Creating required files and folders
 

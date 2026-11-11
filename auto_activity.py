@@ -34,7 +34,7 @@ def reset(chat_id):
 
 
 def record(chat_id, phase, message, duration_s=None, text=None, level='info', **details):
-    """Зафиксировать операцию; дедлайн — время настоящей, уже выбранной задержки."""
+    """Зафиксировать операцию; дедлайн - время настоящей, уже выбранной задержки."""
     global _sequence
     with _lock:
         now = time.time()
@@ -43,7 +43,8 @@ def record(chat_id, phase, message, duration_s=None, text=None, level='info', **
         entry = {'id': _sequence, 'at': now, 'phase': phase, 'message': message,
                  'level': level, **details}
         if phase in {'typing', 'choosing_sticker', 'choosing_image', 'send_queue', 'slow_mode_wait', 'telegram_send',
-                     'correction_wait', 'correction_typing', 'correction_send', 'pause', 'part_done'}:
+                     'correction_wait', 'correction_typing', 'correction_send', 'pause', 'part_done',
+                     'voice_enhance', 'voice_tts', 'recording_voice', 'voice_break', 'voice_failed'}:
             for key in ('part', 'total', 'kind'):
                 if key in (state['current'] or {}):
                     entry.setdefault(key, state['current'][key])

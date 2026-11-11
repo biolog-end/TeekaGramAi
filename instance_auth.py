@@ -54,7 +54,7 @@ def cancel():
 
 
 async def login(client, request_input=None):
-    """Одна процедура входа; источник ввода — консоль или ожидающая веб-форма."""
+    """Одна процедура входа; источник ввода - консоль или ожидающая веб-форма."""
     from telethon import errors
     read = request_input if request_input is not None else ask
     phone_hint = 'Введите номер телефона Telegram-аккаунта в международном формате.'

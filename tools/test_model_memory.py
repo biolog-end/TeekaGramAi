@@ -13,6 +13,14 @@ from unittest.mock import AsyncMock, patch
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+# Общие ключи и счётчики пользователя тесты не трогают.
+STATE_ROOT = tempfile.mkdtemp(prefix='teeka_tests_')
+STATE_DIRS = ('AI_ROUTER_DIR', 'GEMINI_BUDGET_DIR', 'OPENAI_BUDGET_DIR')
+for _name in STATE_DIRS:
+    os.environ[_name] = os.path.join(STATE_ROOT, _name.lower())
+
+import ai_router
+import ai_router.router
 import character_utils
 import main
 import openai_models
@@ -21,9 +29,7 @@ import instance_paths
 import settings_manager
 import web_routes
 import gemini_models
-import gemini_quota
 import gemini_budget
-import gemini_budget.core
 import model_fallbacks
 import events
 import gemini_utils
@@ -31,6 +37,46 @@ import key_pool
 import sticker_ai
 import sticker_store
 from google.genai import errors as genai_errors, types as genai_types
+
+
+def fresh_state():
+    """Пустые хранилище ключей и счётчики для одного теста."""
+    import shutil
+    import openai_budget.core
+    for name in STATE_DIRS:
+        shutil.rmtree(os.environ[name], ignore_errors=True)
+        os.makedirs(os.environ[name], exist_ok=True)
+    openai_budget.core._config_cache = None
+
+
+def gemini_api_error(code=429, details=None, message='Check your plan and billing details.'):
+    return genai_errors.APIError(code, {'error': {
+        'code': code, 'message': message, 'status': 'RESOURCE_EXHAUSTED', 'details': details or []}})
+
+
+def quota_violation(quota_id, **extra):
+    return {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{
+        'quotaId': quota_id, 'quotaDimensions': {'model': 'gemini-backend-alias'}, **extra}]}
+
+
+def gemini_reply(text='ответ', prompt_tokens=12):
+    return genai_types.GenerateContentResponse(
+        candidates=[genai_types.Candidate(content=genai_types.Content(role='model', parts=[genai_types.Part(text=text)]),
+                                          finish_reason='STOP')],
+        usage_metadata=genai_types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=prompt_tokens, total_token_count=prompt_tokens + 5))
+
+
+def openai_reply(text='Привет'):
+    return SimpleNamespace(id='resp', output_text=text, output=[], status='completed', incomplete_details=None,
+                           usage=SimpleNamespace(input_tokens=10, output_tokens=5, total_tokens=15,
+                                                 input_tokens_details=SimpleNamespace(cached_tokens=0),
+                                                 output_tokens_details=SimpleNamespace(reasoning_tokens=0)))
+
+
+def fake_clients(**by_secret):
+    """Заменяет клиентов SDK в ai_router: клиент выбирается по секрету ключа."""
+    return patch.object(ai_router.router, 'client_for', lambda _provider, secret, *_a, **_k: by_secret[secret])
 
 
 class ModelAndMemoryTests(unittest.TestCase):
@@ -46,7 +92,7 @@ class ModelAndMemoryTests(unittest.TestCase):
                 {'id': 100 + index, 'access_hash': 200 + index, 'set_id': 300 + index}]}
 
         catalog = sticker_ai._catalog_text(fixture)
-        self.assertIn('Пак программы **menhera_chan** — героиня Menhera', catalog)
+        self.assertIn('Пак программы **menhera_chan** - героиня Menhera', catalog)
         self.assertIn('Пак программы **остальные**', catalog)
         self.assertIn('sticker_ids=1,2', catalog)
         self.assertIn('telegram_set_ids=101', catalog)
@@ -102,20 +148,19 @@ class ModelAndMemoryTests(unittest.TestCase):
     def test_temperature_reaches_provider_configs_without_breaking_reasoning(self):
         for value in (0, 2):
             settings = {'temperature': value}
-            for model in ('gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite', 'gemma-4-31b-it'):
-                self.assertEqual(gemini_utils.build_generation_config(settings, model).temperature, value)
-            for model in ('gpt-4.1', 'gpt-4o-mini', 'gpt-5.1', 'gpt-5.2', 'gpt-5.4', 'gpt-5.4-2026-03-05'):
-                config = gemini_utils.build_generation_config(settings, model)
-                self.assertEqual(config['temperature'], value)
-                if openai_models.supports_reasoning(model):
-                    self.assertEqual(config['reasoning'], {'effort': 'none'})
+            for model in ('gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemma-4-31b-it',
+                          'gpt-4.1', 'gpt-5.4', 'gpt-5-mini'):
+                self.assertEqual(gemini_utils.build_generation_config(settings, model)['temperature'], value)
             reasoning = gemini_utils.build_generation_config(dict(settings, enable_thinking=True), 'gpt-5.4')
-            self.assertEqual(reasoning['reasoning'], {'effort': 'high'})
-            self.assertNotIn('temperature', reasoning)
-            for model in ('gpt-5', 'gpt-5-mini', 'o3', 'gpt-5.4-mini', 'gpt-5.6-sol'):
-                self.assertNotIn('temperature', gemini_utils.build_generation_config(settings, model))
-        self.assertIsNone(gemini_utils.build_generation_config({}, 'gemini-3.8-flash').temperature)
+            self.assertEqual(reasoning['thinking'], 'high')
+            low = gemini_utils.build_generation_config({'enable_thinking': True, 'reasoning_effort': 'low'}, 'gpt-5.4')
+            self.assertEqual(low['thinking'], 'low')
+            self.assertNotIn('thinking', gemini_utils.build_generation_config({'enable_thinking': True}, 'gpt-4.1'))
+        self.assertNotIn('temperature', gemini_utils.build_generation_config({}, 'gemini-3.8-flash'))
         self.assertNotIn('temperature', gemini_utils.build_generation_config({}, 'gpt-5.4'))
+        self.assertEqual(gemini_utils.build_generation_config({'enable_google_search': True}, 'gemini-3.8-flash')['search'],
+                         True)
+        self.assertNotIn('search', gemini_utils.build_generation_config({'enable_google_search': True}, 'gpt-5.4'))
         for value in (None, '', '  '):
             self.assertIsNone(gemini_utils.parse_temperature(value))
         for value in (-.1, 2.1, 'NaN', 'inf', True, 'text'):
@@ -502,24 +547,23 @@ class ModelAndMemoryTests(unittest.TestCase):
             self.assertIn('Сначала найдите', response.get_json()['message'])
 
     def test_temperature_is_sent_to_responses_api_including_zero(self):
+        fresh_state()
+        ai_router.keys.add('openai', 'sk-proj-test')
         calls = []
         def create(**kwargs):
             calls.append(kwargs)
-            return SimpleNamespace(output_text='Привет', output=[], usage=None)
+            return openai_reply()
         fake = SimpleNamespace(responses=SimpleNamespace(create=create))
         with tempfile.TemporaryDirectory() as temp_dir, \
              patch.object(gemini_utils, 'GENERATION_LOG_FILE', str(Path(temp_dir) / 'generation.txt')), \
-             patch.object(gemini_utils, '_check_openai_budget', return_value=None), \
-             patch.object(gemini_utils, '_log_response'), \
-             patch.object(providers, 'budget', return_value=None), \
-             patch.object(key_pool, 'call_with_rotation', side_effect=lambda fn, **kw: (fn(fake), None)):
+             fake_clients(**{'sk-proj-test': fake}):
             for model, settings, expected in (
                 ('gpt-4.1', {'temperature': 0}, 0),
                 ('gpt-5.4', {'temperature': 2}, 2),
                 ('gpt-5.4', {'temperature': 2, 'enable_thinking': True}, None),
                 ('gpt-5-mini', {'temperature': 2}, None)):
                 config = gemini_utils.build_generation_config(settings, model)
-                self.assertEqual(gemini_utils._generate_openai(model, 'test',
+                self.assertEqual(gemini_utils.generate_chat_reply_original(model, 'test',
                     [{'role': 'user', 'parts': [{'text': 'Привет'}]}], config), ('Привет', None))
                 self.assertEqual(calls[-1].get('temperature'), expected)
                 if model == 'gpt-5.4' and expected is not None:
@@ -567,6 +611,14 @@ class ModelAndMemoryTests(unittest.TestCase):
                                          'auto_mode_initial_wait': 12.0,
                                          'typing_delay_ms_min': 80.0,
                                          'substitution_chance': 0.0})
+            # Поля веток другого типа чата в форме нет - сохранённое значение остаётся.
+            branch_form = dict(dm_form, dm_branch_prompt='СВОЙ ПРОМПТ', dm_branch_return_after_messages='5')
+            self.assertEqual(client.post('/save_chat_settings/-1000', data=branch_form).status_code, 200)
+            without_branch = {key: value for key, value in dm_form.items()
+                              if not key.startswith('dm_branch_')}
+            self.assertEqual(client.post('/save_chat_settings/-1000', data=without_branch).status_code, 200)
+            self.assertEqual(settings_manager.get_chat_settings(-1000)['dm_branch_prompt'], 'СВОЙ ПРОМПТ')
+            self.assertEqual(settings_manager.get_chat_settings(-1000)['dm_branch_return_after_messages'], 5)
             invalid_dm = dict(dm_form, cluster_dm_auto_mode_check_interval='0.1')
             self.assertEqual(client.post('/save_chat_settings/-1000', data=invalid_dm).status_code, 400)
             self.assertEqual(settings_manager.get_chat_settings(-1000)['cluster_dm_settings_overrides'],
@@ -606,15 +658,21 @@ class ModelAndMemoryTests(unittest.TestCase):
                       'gemini-robotics-er-2-preview', 'gemini-3.8-live'):
             self.assertFalse(gemini_models.is_text_model(model))
             self.assertNotIn(model, options)
+        def provider_config(model, settings):
+            params = gemini_utils.build_generation_config(settings, model)
+            options = ai_router.request.Options(**{k: v for k, v in params.items()
+                                                   if k in ai_router.request.Options.__dataclass_fields__})
+            return ai_router.request.gemini_config(model, options, [])
         for enabled, level in ((True, 'HIGH'), (False, 'MINIMAL')):
-            config = gemini_utils.build_generation_config({'enable_thinking': enabled}, 'gemma-4-31b-it')
+            config = provider_config('gemma-4-31b-it', {'enable_thinking': enabled})
             self.assertEqual(config.thinking_config.thinking_level, level)
             self.assertIsNone(config.thinking_config.thinking_budget)
-        self.assertIsNone(gemini_utils.build_generation_config({'enable_google_search': True}, 'gemma-4-31b-it').tools)
-        config = gemini_utils.build_generation_config({'enable_thinking': True}, 'gemini-3.8-flash')
+        self.assertIsNone(provider_config('gemma-4-31b-it', {'enable_google_search': True}).tools)
+        config = provider_config('gemini-3.8-flash', {'enable_thinking': True})
         self.assertEqual(config.thinking_config.thinking_level, 'HIGH')
         self.assertIsNone(config.thinking_config.thinking_budget)
         self.assertEqual(config.http_options.timeout, 300000)
+        self.assertEqual(config.http_options.retry_options.attempts, 1)
         old = {'auto_fallback_request_timeout_s': 120}
         self.assertEqual(settings_manager._with_current_timeout(old)['auto_fallback_request_timeout_s'], 300)
         self.assertEqual(old['auto_fallback_request_timeout_s'], 120)
@@ -722,7 +780,7 @@ class ModelAndMemoryTests(unittest.TestCase):
         generated_with = []
 
         def fake_generate(**kwargs):
-            generated_with.append(kwargs['model_name'])
+            generated_with.append(kwargs['chain'])
             return 'важное событие', None
 
         characters = {'one': {'memory_prompt': '', 'personality_prompt': 'роль',
@@ -740,17 +798,16 @@ class ModelAndMemoryTests(unittest.TestCase):
             character_utils.update_character_memory('one', 'Чат', False,
                                                     [{'role': 'user', 'parts': [{'text': 'Ещё'}]}],
                                                     model_name='gpt-5.4-mini')
-        self.assertEqual(generated_with, ['gpt-5.6-terra', 'gpt-5-mini'])
+        default = providers.DEFAULT_MEMORY_CHAIN
+        self.assertEqual(generated_with, [['gpt-5.6-terra'] + default, default])
 
-    def test_memory_receives_one_text_transcript_and_retries_old_lite_model(self):
+    def test_memory_receives_one_text_transcript_and_old_lite_gets_successor(self):
         calls = []
         characters = {'one': {'memory_prompt': '', 'personality_prompt': 'роль',
-                              'memory_model_name': 'gemini-2.5-flash-lite'}}
+                              'memory_model_chain': ['gemini-2.5-flash-lite']}}
 
         def generate(**kwargs):
             calls.append(kwargs)
-            if len(calls) == 1:
-                return None, 'This model is no longer available to new users'
             return 'Я запомнил важное событие.', None
 
         history = [{'role': 'user', 'parts': [{'text': '(ID: 1) привет'}]},
@@ -764,8 +821,8 @@ class ModelAndMemoryTests(unittest.TestCase):
                                                                      model_name='gemini-3.8-flash')
         self.assertIsNone(error)
         self.assertIn('важное событие', memory)
-        self.assertEqual([call['model_name'] for call in calls],
-                         ['gemini-2.5-flash-lite', 'gemini-3.5-flash-lite'])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['chain'], ['gemini-2.5-flash-lite', 'gemini-3.5-flash-lite'])
         self.assertEqual(calls[0]['chat_history'][0]['role'], 'user')
         self.assertEqual(len(calls[0]['chat_history']), 1)
         transcript = calls[0]['chat_history'][0]['parts'][0]['text']
@@ -790,6 +847,104 @@ class ModelAndMemoryTests(unittest.TestCase):
         self.assertEqual(generate.call_count, 2)
         self.assertIn('Я узнал', memory)
         self.assertNotIn('(ID: 15)', memory)
+
+    def test_memory_ladder_goes_to_ai_router_in_one_call(self):
+        calls = []
+        characters = {'one': {'memory_prompt': '', 'personality_prompt': 'роль',
+                              'memory_model_chain': ['gpt-5.4-mini', 'gemini-3.5-flash-lite']}}
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            return 'Я запомнил, что все обсуждали игры.', None
+
+        with patch.object(character_utils, 'get_character', return_value=characters['one']), \
+             patch.object(character_utils, 'load_characters', return_value=characters), \
+             patch.object(character_utils, 'save_characters', return_value=True), \
+             patch.object(character_utils, 'generate_chat_reply_original', side_effect=generate):
+            memory, error = character_utils.update_character_memory(
+                'one', 'Чат', True, [{'role': 'user', 'parts': [{'text': 'игры'}]}],
+                model_name='gemini-3.8-flash', allow_paid_overage=True)
+        self.assertIsNone(error)
+        self.assertIn('обсуждали игры', memory)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]['chain'], ['gpt-5.4-mini', 'gemini-3.5-flash-lite'])
+        # В лесенке бесплатная GPT не уходит в платные токены даже при разрешённом превышении:
+        # кончился пул - ai_router берёт следующую модель.
+        self.assertEqual(calls[0]['config'], {'allow_paid_overage': False, 'strict_free_budget': True})
+        single = character_utils.memory_generation_config(['gpt-5.4-mini'], True)
+        self.assertEqual(single, {'allow_paid_overage': True})
+
+    def test_memory_ladder_failure_is_reported_and_not_saved(self):
+        characters = {'one': {'memory_prompt': 'старое', 'personality_prompt': 'роль',
+                              'memory_model_chain': ['gpt-5-mini', 'gemini-3.1-flash-lite']}}
+        failure = 'Все модели цепочки не сработали. gpt-5-mini: quota; gemini-3.1-flash-lite: пустой ответ'
+        with patch.object(character_utils, 'get_character', return_value=characters['one']), \
+             patch.object(character_utils, 'load_characters', return_value=characters), \
+             patch.object(character_utils, 'save_characters', return_value=True) as save, \
+             patch.object(character_utils, 'generate_chat_reply_original', return_value=(None, failure)):
+            memory, error = character_utils.update_character_memory(
+                'one', 'Чат', False, [{'role': 'user', 'parts': [{'text': 'x'}]}], model_name='gpt-5.4')
+        self.assertIsNone(memory)
+        self.assertIn(failure, error)
+        save.assert_not_called()
+
+    def test_reply_adapter_hands_ladder_to_ai_router(self):
+        import gemini_utils
+        with patch.object(gemini_utils.ai_router, 'generate',
+                          side_effect=ai_router.AllFailedError('Все модели цепочки не сработали.')) as generate, \
+             patch.object(gemini_utils, '_write_request_log'), patch.object(gemini_utils, '_log_response'):
+            text, error = gemini_utils.generate_chat_reply_original(
+                None, 'промпт', [{'role': 'user', 'parts': [{'text': 'x'}]}],
+                chain=['gpt-5.4', 'gpt-5.4-mini'], config={'allow_paid_overage': False, 'strict_free_budget': True})
+            self.assertIsNone(text)
+            self.assertIn('цепочки', error)
+            kwargs = generate.call_args.kwargs
+            self.assertEqual(kwargs['chain'], ['gpt-5.4', 'gpt-5.4-mini'])
+            self.assertNotIn('model', kwargs)
+            self.assertEqual((kwargs['allow_paid'], kwargs['strict_budget']), (False, True))
+            gemini_utils.generate_chat_reply_original('gpt-5.4', 'промпт',
+                                                      [{'role': 'user', 'parts': [{'text': 'x'}]}])
+            self.assertEqual(generate.call_args.kwargs['model'], 'gpt-5.4')
+            self.assertNotIn('chain', generate.call_args.kwargs)
+
+    def test_memory_chain_default_is_smart_gpt_then_mini_then_gemini(self):
+        default = ['gpt-5.4', 'gpt-5.4-mini', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
+        self.assertEqual(character_utils.memory_model_chain({}), default)
+        self.assertEqual(character_utils.memory_model_chain({'memory_model_name': 'gpt-5-nano'}),
+                         ['gpt-5-nano'] + default)
+        self.assertEqual(character_utils.memory_model_chain({'memory_model_name': 'gpt-5.4-mini'}),
+                         ['gpt-5.4-mini', 'gpt-5.4', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'])
+        self.assertEqual(character_utils.memory_model_chain(
+            {'memory_model_name': 'gpt-5-nano', 'memory_model_chain': ['gpt-5-mini', 'gpt-5-mini', ' ']}),
+            ['gpt-5-mini'])
+
+    def test_auto_memory_waits_after_failure_and_moves_anchor_to_newest(self):
+        import bot_logic
+        from auto_chat_cycle import AutoChatState
+
+        def window(ids):
+            return [{'role': 'user', 'message_id': i, 'parts': [{'text': f'Сообщение {i}'}]} for i in ids]
+
+        state = AutoChatState()
+        progress = lambda *args, **kwargs: None
+        step = lambda history: bot_logic._auto_memory_step(
+            state, history, 'one', {}, 'Чат', -100, 'gemini-3.8-flash', {}, progress)
+        with patch.object(bot_logic.character_utils, 'update_character_memory',
+                          side_effect=[(None, 'quota'), ('память', None)]) as update:
+            step(window([1, 2, 3]))
+            self.assertEqual(state.memory_anchor, 1)
+            step(window([2, 3, 4]))  # якорь ушёл - ошибка цепочки
+            self.assertEqual(update.call_count, 1)
+            step(window([3, 4, 5]))  # пауза: на каждом ходу не повторяем
+            self.assertEqual(update.call_count, 1)
+            state.memory_retry_at = 0.0
+            step(window([3, 4, 5]))
+            self.assertEqual(update.call_count, 2)
+            # Сжато окно 1-3; следующий раз - когда уйдёт 3, а не через одно сообщение.
+            self.assertEqual([m['message_id'] for m in update.call_args.kwargs['chat_history']], [1, 2, 3])
+            self.assertEqual(state.memory_anchor, 3)
+            step(window([3, 4, 5, 6]))
+            self.assertEqual(update.call_count, 2)
 
     def test_reply_context_fetches_at_most_three_ancestors(self):
         import telegram_utils
@@ -842,6 +997,53 @@ class ModelAndMemoryTests(unittest.TestCase):
                 self.assertEqual(invalid.status_code, 400)
                 self.assertEqual(characters['one']['memory_model_name'], 'gpt-5-mini')
 
+    def test_save_character_persists_memory_chain(self):
+        characters = {'one': {'name': 'Персонаж', 'memory_prompt': ''}}
+        with patch.object(web_routes.character_utils, 'load_characters', return_value=characters), \
+             patch.object(web_routes.character_utils, 'save_characters', return_value=True), \
+             patch.object(web_routes, 'load_chat_settings', return_value={}), \
+             patch.object(web_routes, 'save_chat_settings', return_value=True):
+            with main.app.test_client() as client:
+                response = client.post('/character/save/one/1000',
+                                       data={'memory_model_chain': 'gpt-5-mini\ngemini-3.5-flash-lite\ngpt-5-mini'})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(characters['one']['memory_model_chain'], ['gpt-5-mini', 'gemini-3.5-flash-lite'])
+                self.assertEqual(characters['one']['memory_model_name'], 'gpt-5-mini')
+                invalid = client.post('/character/save/one/1000',
+                                      data={'memory_model_chain': 'gpt-5-mini\ngpt-5-audio'})
+                self.assertEqual(invalid.status_code, 400)
+                self.assertEqual(characters['one']['memory_model_chain'], ['gpt-5-mini', 'gemini-3.5-flash-lite'])
+                cleared = client.post('/character/save/one/1000', data={'memory_model_chain': ''})
+                self.assertEqual(cleared.status_code, 200)
+                self.assertEqual(characters['one']['memory_model_chain'], [])
+                self.assertEqual(characters['one']['memory_model_name'], '')
+
+    def test_save_character_keeps_memory_added_while_form_was_open(self):
+        opened = '# Память\n- 2026-11-04, переписка в группе Чат: старое'
+        characters = {'one': {'name': 'Персонаж',
+                              'memory_prompt': opened + '\n- 2026-11-04, переписка в группе Чат: новое от бота'}}
+        with patch.object(web_routes.character_utils, 'load_characters', return_value=characters), \
+             patch.object(web_routes.character_utils, 'save_characters', return_value=True), \
+             patch.object(web_routes, 'load_chat_settings', return_value={}), \
+             patch.object(web_routes, 'save_chat_settings', return_value=True):
+            with main.app.test_client() as client:
+                # Форма не трогала память - остаётся версия из файла.
+                data = client.post('/character/save/one/1000', data={
+                    'memory_prompt': opened.replace('\n', '\r\n'), 'memory_prompt_base': opened}).get_json()
+                self.assertIn('новое от бота', characters['one']['memory_prompt'])
+                self.assertEqual(data['memory_prompt'], characters['one']['memory_prompt'])
+                # Ручная правка сохраняется, а запись бота дописывается.
+                client.post('/character/save/one/1000', data={
+                    'memory_prompt': opened + '\n- мой факт', 'memory_prompt_base': opened})
+                memory = characters['one']['memory_prompt']
+                self.assertIn('- мой факт', memory)
+                self.assertIn('новое от бота', memory)
+                # Удалённая руками строка не возвращается.
+                client.post('/character/save/one/1000', data={
+                    'memory_prompt': memory.replace('\n- мой факт', ''), 'memory_prompt_base': memory})
+                self.assertNotIn('мой факт', characters['one']['memory_prompt'])
+                self.assertIn('новое от бота', characters['one']['memory_prompt'])
+
     def test_budget_endpoint_reports_shared_balance(self):
         fake = SimpleNamespace(status=lambda: {'groups': {'large': {'left': 120000},
                                                            'small': {'left': 2400000}}, 'source': 'local'})
@@ -871,124 +1073,34 @@ class ModelAndMemoryTests(unittest.TestCase):
             self.assertEqual(main.choose_account(use_last=True), 'accounts/second')
 
 
-class GeminiQuotaTests(unittest.TestCase):
-    @staticmethod
-    def api_error(code=429, details=None, message='Check your plan and billing details.'):
-        return genai_errors.APIError(code, {'error': {
-            'code': code, 'message': message, 'status': 'RESOURCE_EXHAUSTED',
-            'details': details or []}})
+class GenerationErrorTests(unittest.TestCase):
+    """Ошибки API доходят до интерфейса и generation_log.txt; разбор 429 проверяет ai_router."""
 
-    @staticmethod
-    def violation(quota_id, **extra):
-        return {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{
-            'quotaId': quota_id, 'quotaDimensions': {'model': 'gemini-backend-alias'}, **extra}]}
+    def setUp(self):
+        fresh_state()
+        ai_router.keys.add('gemini', 'fake-gemini-key', label='Тест')
 
-    def test_quota_report_and_wait(self):
-        minute = self.violation('GenerateContentInputTokensPerModelPerMinute-FreeTier')
-        day = self.violation('GenerateRequestsPerDayPerProjectPerModel-FreeTier')
-        retry = {'@type': 'type.googleapis.com/google.rpc.RetryInfo', 'retryDelay': '12.5s'}
-        cases = [
-            ([minute, retry], 'TPM', 1012.5),
-            ([day, retry], 'RPD', 9000),
-            ([minute, day, retry], 'RPD', 9000),
-            ([self.violation('InputTokensPerDay')], 'TPD', 9000),
-            ([self.violation('RequestsPerMinute')], 'RPM', 1060),
-            ([self.violation('RequestsPerMinute', quotaValue='0'), retry], 'равна 0', 2800),
-            ([{'@type': 'type.googleapis.com/google.rpc.ErrorInfo', 'reason': 'RATE_LIMIT_EXCEEDED',
-               'metadata': {'quota_limit_value': '0', 'quota_metric': 'input_tokens',
-                            'quota_unit': '1/min/{project}/{model}', 'model': 'gemini-backend-alias'}}], 'равна 0', 2800),
-            ([], 'без типа квоты', 0),
-        ]
-        with patch.object(key_pool.time, 'time', return_value=1000), \
-             patch.object(key_pool, '_next_pacific_midnight_ts', return_value=9000):
-            for details, label, deadline in cases:
-                with self.subTest(label=label, details=details):
-                    error = self.api_error(details=details)
-                    failure = key_pool._classify_gemini(error, 'gemini-requested')
-                    self.assertEqual(failure['model'], 'gemini-requested')
-                    self.assertEqual(failure['until'], deadline)
-                    self.assertIn(label, failure['reason'])
-                    self.assertEqual(failure['report']['zero_limit'], label == 'равна 0')
-                    if label == 'без типа квоты':
-                        self.assertNotIn('RPM', failure['reason'])
-            legacy = self.api_error(message='Quota exceeded, limit: 0.5, model: gemini-requested')
-            self.assertFalse(key_pool._quota_details(legacy)['zero_limit'])
-            legacy.message = 'Quota exceeded, limit: 0, model: gemini-requested. Please retry in 5s.'
-            self.assertTrue(key_pool._quota_details(legacy)['zero_limit'])
-            actual_zero = self.api_error(details=[minute, day, {'retryDelay': '28s'}], message=(
-                'Quota exceeded for metric: generate_content_free_tier_input_token_count, '
-                'limit: 0, model: gemini-2.5-pro\nPlease retry in 28.45304763s.'))
-            failure = key_pool._classify_gemini(actual_zero, 'gemini-2.5-pro')
-            self.assertIn('равна 0', failure['reason'])
-            self.assertEqual(failure['until'], 2800)
-            raw = self.api_error()
-            raw.details = [minute, {'retryDelay': {'seconds': '7', 'nanos': 500000000}}]
-            self.assertEqual(key_pool._quota_details(raw)['retry_s'], 7.5)
-
-    def test_independent_projects_and_requested_alias(self):
-        keys = [{'id': name, 'label': name, 'key': 'unused', 'provider': 'gemini', 'enabled': True}
-                for name in ('project-a', 'project-b')]
-        state = {entry['id']: key_pool._blank_state() for entry in keys}
-        calls = []
-        def request(client):
-            calls.append(client)
-            if len(calls) == 1:
-                raise self.api_error(details=[self.violation('RequestsPerMinute', quotaValue='5')])
-            return 'ОК'
-        with patch.object(key_pool, '_keys', keys), patch.object(key_pool, '_state', state), \
-             patch.object(key_pool, '_cursor', 0), patch.object(key_pool, '_get_client', side_effect=lambda k: k['id']):
-            self.assertEqual(key_pool.call_with_rotation(request, model='gemini-requested'), ('ОК', None))
-            self.assertIn('gemini-requested', state['project-a']['model_cooldowns'])
-            self.assertNotIn('gemini-backend-alias', state['project-a']['model_cooldowns'])
-            self.assertFalse(state['project-b']['model_cooldowns'])
-            self.assertEqual(state['project-a']['cooldown_until'], 0)
-            self.assertEqual(key_pool.call_with_rotation(request, model='gemini-other'), ('ОК', None))
-            self.assertEqual(key_pool.call_with_rotation(request, model='gemini-requested'), ('ОК', None))
-        self.assertEqual(calls, ['project-a', 'project-b', 'project-a', 'project-b'])
-
-    def test_model_access_does_not_disable_key_or_hide_file_errors(self):
-        cases = [(403, 'Model gemini-test: access denied', 2),
-                 (404, 'models/gemini-test is not found for API version v1beta', 2),
-                 (404, 'This model models/gemini-2.5-pro is no longer available to new users. Please update your code to use a newer model.', 2),
-                 (404, 'File files/missing was not found', 1),
-                 (403, 'Permission denied on file files/private', 1)]
-        for code, message, expected_calls in cases:
-            with self.subTest(code=code, message=message):
-                keys = [{'id': name, 'label': name, 'key': 'unused', 'provider': 'gemini', 'enabled': True}
-                        for name in ('a', 'b')]
-                state = {entry['id']: key_pool._blank_state() for entry in keys}
-                calls = []
-                def request(client):
-                    calls.append(client)
-                    if client == 'a':
-                        raise self.api_error(code, message=message)
-                    return 'ОК'
-                with patch.object(key_pool, '_keys', keys), patch.object(key_pool, '_state', state), \
-                     patch.object(key_pool, '_cursor', 0), patch.object(key_pool, '_get_client', side_effect=lambda k: k['id']):
-                    result, error = key_pool.call_with_rotation(request, model='gemini-test')
-                self.assertEqual(len(calls), expected_calls)
-                self.assertTrue(keys[0]['enabled'])
-                self.assertEqual(bool(state['a']['model_cooldowns']), expected_calls == 2)
-                self.assertEqual(result, 'ОК' if expected_calls == 2 else None)
-                self.assertEqual(error is None, expected_calls == 2)
-        invalid = self.api_error(400, details=[{'reason': 'API_KEY_INVALID'}])
-        self.assertEqual(key_pool._classify_gemini(invalid, 'gemini-test')['kind'], 'bad_key')
+    def failing_client(self, error):
+        def generate_content(**_kwargs):
+            raise error
+        return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
 
     def test_quota_error_keeps_api_report_in_generation_log_with_media(self):
-        error = self.api_error(details=[self.violation('RequestsPerMinute', quotaValue='0', subject='full-report-subject')])
-        failure_text = key_pool._describe_failure(key_pool._classify_gemini(error, 'gemini-3.5-flash-lite'), 'gemini')
+        error = gemini_api_error(details=[quota_violation('RequestsPerMinute', quotaValue='0',
+                                                          subject='full-report-subject')])
         history = [{'role': 'user', 'parts': [{'text': 'Что на картинке?'},
                                             {'mime_type': 'image/jpeg', 'image_base64': 'aW1hZ2U='}]}]
         with tempfile.TemporaryDirectory() as temp_dir, \
              patch.object(gemini_utils, 'GENERATION_LOG_FILE', str(Path(temp_dir) / 'generation.log')), \
-             patch.object(key_pool, 'is_configured', return_value=True), \
-             patch.object(key_pool, 'call_with_rotation', return_value=(None, failure_text)):
+             fake_clients(**{'fake-gemini-key': self.failing_client(error)}):
             result, returned_error = gemini_utils.generate_chat_reply_original('gemini-3.5-flash-lite', 'Персонаж', history)
             log = Path(gemini_utils.GENERATION_LOG_FILE).read_text(encoding='utf-8')
         self.assertIsNone(result)
-        self.assertEqual(returned_error, failure_text)
-        for expected in ('CONTENTS', 'Что на картинке?', '[MEDIA DATA PRESENT]', 'RESPONSE', 'quotaValue', 'равна 0', 'full-report-subject', 'status=RESOURCE_EXHAUSTED'):
+        self.assertIn('равна 0', returned_error)
+        for expected in ('CONTENTS', 'Что на картинке?', '[MEDIA DATA PRESENT]', 'RESPONSE', 'quotaValue',
+                         'равна 0', 'full-report-subject', 'status=RESOURCE_EXHAUSTED'):
             self.assertIn(expected, log)
+        self.assertNotIn('fake-gemini-key', log)
         self.assertTrue(gemini_models.is_retired('models/gemini-3-pro-preview'))
         self.assertFalse(gemini_models.is_retired('gemini-3.1-flash-lite-preview'))
         self.assertFalse(gemini_models.is_retired('gemini-3-flash-preview'))
@@ -996,35 +1108,32 @@ class GeminiQuotaTests(unittest.TestCase):
         self.assertFalse(gemini_models.get_model_info('gemini-3.1-pro-preview')['free_tier'])
 
     def test_search_429_explains_free_tier_and_preserves_original_error(self):
-        original = key_pool._describe_failure(key_pool._classify_gemini(self.api_error(details=[{
-            '@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'url': 'https://ai.google.dev/gemini-api/docs/rate-limits'}]}]),
-            'gemini-3.5-flash-lite'), 'gemini')
+        error = gemini_api_error(details=[{'@type': 'type.googleapis.com/google.rpc.Help',
+                                           'links': [{'url': 'https://ai.google.dev/gemini-api/docs/rate-limits'}]}])
         history = [{'role': 'user', 'parts': [{'text': 'Привет'}]}]
         with tempfile.TemporaryDirectory() as temp_dir, \
              patch.object(gemini_utils, 'GENERATION_LOG_FILE', str(Path(temp_dir) / 'generation.log')), \
-             patch.object(key_pool, 'is_configured', return_value=True), \
-             patch.object(key_pool, 'call_with_rotation', return_value=(None, original)):
+             fake_clients(**{'fake-gemini-key': self.failing_client(error)}):
             config = gemini_utils.build_generation_config({'enable_google_search': True}, 'gemini-3.5-flash-lite')
-            result, error = gemini_utils.generate_chat_reply_original('gemini-3.5-flash-lite', 'Персонаж', history, config)
+            result, returned_error = gemini_utils.generate_chat_reply_original('gemini-3.5-flash-lite', 'Персонаж',
+                                                                               history, config)
             log = Path(gemini_utils.GENERATION_LOG_FILE).read_text(encoding='utf-8')
         self.assertIsNone(result)
-        self.assertIn(original, error)
-        self.assertIn('выключите', error)
-        self.assertIn('Google Search', error)
-        self.assertNotIn('RPM', error)
-        self.assertIn(error, log)
+        self.assertIn('429', returned_error)
+        self.assertIn('выключите', returned_error)
+        self.assertIn('Google Search', returned_error)
+        self.assertNotIn('RPM', returned_error)
+        self.assertIn(returned_error, log)
 
 
-class SharedGeminiUsageTests(unittest.TestCase):
-    """Проверяем реальное файловое резервирование; все ключи и ответы вымышленные."""
+class KeyRoutesTests(unittest.TestCase):
+    """Маршруты ключей работают с общим хранилищем ai_router; все ключи вымышленные."""
+
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-        self.path = str(Path(self.directory.name) / 'usage.json')
-        self.addCleanup(patch.stopall)
-        patch.object(gemini_quota, 'USAGE_FILE', self.path).start()
+        fresh_state()
         self.key = 'test-quota-key-a'
         self.model = 'gemini-3.8-flash'
+        self.key_id = ai_router.keys.add('gemini', self.key, label='Тест')['id']
 
     def values(self, **changes):
         result = dict(rpm=5, tpm=250000, rpd=20, requests_today=0, successful_today=0,
@@ -1032,377 +1141,124 @@ class SharedGeminiUsageTests(unittest.TestCase):
         result.update(changes)
         return result
 
-    def test_paid_pro_models_do_not_consume_nonexistent_free_quota(self):
-        entry = {'id': 'paid', 'label': 'Платный проект', 'key': self.key,
-                 'provider': 'gemini', 'enabled': True}
-        with patch.object(key_pool, '_keys', [entry]), \
-             patch.object(key_pool, '_state', {'paid': key_pool._blank_state()}), \
-             patch.object(key_pool, '_cursor', 0), \
-             patch.object(key_pool, '_get_client', return_value='client'), \
-             patch.object(gemini_quota, 'reserve', side_effect=AssertionError('free quota used')):
-            for model in ('gemini-2.5-pro', 'gemini-3.1-pro-preview'):
-                self.assertEqual(key_pool.call_with_rotation(
-                    lambda _client: 'OK', model=model), ('OK', None))
-
-    def snapshot(self, key=None, model=None):
-        rows = gemini_quota.snapshots([{'id': 'a', 'key': key or self.key}])['a']
-        return next(row for row in rows if row['model'] == (model or self.model))
-
-    def test_failed_unknown_quota_and_empty_replies_release_all_counters(self):
-        key = {'id': 'a', 'label': 'Тест', 'key': self.key, 'provider': 'gemini', 'enabled': True}
-        state = {'a': key_pool._blank_state()}
-        def reply(text='', thought=False, finish='STOP'):
-            return SimpleNamespace(candidates=[SimpleNamespace(finish_reason=finish, content=SimpleNamespace(
-                parts=[SimpleNamespace(text=text, thought=thought)]))],
-                usage_metadata=SimpleNamespace(prompt_token_count=123))
-        responses = [GeminiQuotaTests.api_error(504), GeminiQuotaTests.api_error(), reply(),
-                     reply('мысли', thought=True), reply('нет', finish='SAFETY'), reply('ответ')]
-        with patch.object(key_pool, '_keys', [key]), patch.object(key_pool, '_state', state), \
-             patch.object(key_pool, '_cursor', 0), patch.object(key_pool, '_get_client', return_value=object()):
-            for index, response in enumerate(responses):
-                def request(_):
-                    if isinstance(response, Exception):
-                        raise response
-                    return response
-                key_pool.call_with_rotation(request, model=self.model, try_all_keys_on_error=True,
-                                            success_fn=gemini_utils._has_gemini_reply, input_tokens_estimate=50)
-                row = self.snapshot()
-                success = int(index == len(responses) - 1)
-                self.assertEqual((row['requests_today'], row['requests_last_minute'], row['in_flight']),
-                                 (success, success, 0))
-                self.assertEqual(row['input_tokens_last_minute'], 123 if success else 0)
-                self.assertFalse(row['blocked'])
-            self.assertEqual(state['a']['success_count'], 1)
-
-    def test_long_reply_enters_minute_counter_on_completion_and_finish_is_idempotent(self):
-        with patch.object(gemini_quota.time, 'time', return_value=1000):
-            reservation, _ = gemini_quota.reserve(self.key, self.model, 50)
-        with patch.object(gemini_quota.time, 'time', return_value=1100):
-            gemini_quota.finish(self.key, self.model, reservation, success=True, input_tokens=123)
-            gemini_quota.finish(self.key, self.model, reservation, success=True, input_tokens=123)
-            row = self.snapshot()
-        self.assertEqual((row['requests_today'], row['requests_last_minute'], row['input_tokens_last_minute']),
-                         (1, 1, 123))
-
-    def test_v1_attempts_migrate_to_known_successes_without_rewriting_source(self):
-        legacy = Path(self.directory.name) / 'old_attempts.json'
-        now = gemini_quota.time.time()
-        day = gemini_quota._calendar(now)[0]
-        row = {'day': day, 'requests_today': 20, 'successful_today': 3,
-               'minute': [{'id': 'unknown-attempt', 'at': now, 'tokens': 200}], 'pending': {}}
-        raw = json.dumps({'version': 1, 'keys': {gemini_budget.core.fingerprint(self.key): {'models': {self.model: row}}}})
-        legacy.write_text(raw, encoding='utf-8')
-        gemini_budget.import_legacy(legacy, state_file=self.path)
-        current = self.snapshot()
-        self.assertEqual((current['requests_today'], current['successful_today'], current['requests_last_minute']), (3, 3, 0))
-        self.assertEqual(legacy.read_text(encoding='utf-8'), raw)
-
-    def test_key_copy_is_explicit_non_cached_and_rejects_other_instance_ids(self):
-        key = {'id': 'a', 'label': 'Тест', 'key': self.key, 'provider': 'gemini', 'enabled': True}
-        with patch.object(key_pool, '_keys', [key]), patch.object(key_pool, '_state', {'a': key_pool._blank_state()}), \
-             patch.object(events, 'publish') as publish, main.app.test_client() as client:
+    def test_key_copy_is_explicit_non_cached_and_rejects_unknown_ids(self):
+        with patch.object(events, 'publish') as publish, main.app.test_client() as client:
             status = client.get('/api/keys').get_data(as_text=True)
             self.assertNotIn(self.key, status)
-            response = client.post('/api/keys/copy', json={'key_ids': ['a']})
+            response = client.post('/api/keys/copy', json={'key_ids': [self.key_id]})
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json['values'], {'a': self.key})
+            self.assertEqual(response.json['values'], {self.key_id: self.key})
             self.assertEqual(response.headers['Cache-Control'], 'no-store')
             self.assertEqual(client.post('/api/keys/copy', json={'key_ids': ['another-instance']}).status_code, 400)
             self.assertEqual(client.get('/api/keys/copy').status_code, 405)
             self.assertEqual(client.post('/api/keys/copy', headers={'Origin': 'https://other.example'},
-                                         json={'key_ids': ['a']}).status_code, 403)
+                                         json={'key_ids': [self.key_id]}).status_code, 403)
             publish.assert_not_called()
 
-    def test_same_key_shares_day_across_ids_and_other_keys_models_are_independent(self):
-        gemini_quota.correct(self.key, self.model, self.values(requests_today=19, successful_today=19))
-        reservation, error = gemini_quota.reserve(self.key, self.model)
-        self.assertIsNone(error)
-        gemini_quota.finish(self.key, self.model, reservation, success=True, input_tokens=42)
-        rows = gemini_quota.snapshots([{'id': 'other-instance-id', 'key': self.key}])['other-instance-id']
-        row = next(row for row in rows if row['model'] == self.model)
-        self.assertEqual((row['requests_today'], row['successful_today'], row['remaining_day']), (20, 20, 0))
-        self.assertIn('закончились на сегодня', gemini_quota.reserve(self.key, self.model)[1])
-        self.assertIsNone(gemini_quota.reserve('different-test-key', self.model)[1])
-        self.assertIsNone(gemini_quota.reserve(self.key, 'gemini-3.7-flash')[1])
-        self.assertNotIn(self.key, Path(self.path).read_text(encoding='utf-8'))
-
-    def test_minute_input_usage_correction_and_restart_persistence(self):
-        with patch.object(gemini_quota.time, 'time', return_value=1000):
-            for _ in range(5):
-                reservation, error = gemini_quota.reserve(self.key, self.model, 10)
-                self.assertIsNone(error)
-                gemini_quota.finish(self.key, self.model, reservation, success=True, input_tokens=50)
-            row = self.snapshot()
-            self.assertEqual((row['remaining_minute'], row['input_tokens_last_minute']), (0, 250))
-            self.assertIsNotNone(gemini_quota.reserve(self.key, self.model)[1])
-        with patch.object(gemini_quota.time, 'time', return_value=1061):
-            row = self.snapshot()
-            self.assertEqual((row['remaining_minute'], row['requests_today'], row['successful_today']), (5, 5, 5))
-            gemini_quota.correct(self.key, self.model, self.values(requests_today=4, successful_today=4,
-                                                                 requests_last_minute=1, input_tokens_last_minute=249990))
-            self.assertIn('TPM', gemini_quota.reserve(self.key, self.model, 20)[1])
-            self.assertIsNone(gemini_quota.reserve(self.key, self.model, 5)[1])
-
-    def test_server_day_quota_and_manual_correction_clear_shared_pause(self):
-        reservation, error = gemini_quota.reserve(self.key, self.model)
-        failure = key_pool._classify_gemini(GeminiQuotaTests.api_error(details=[
-            GeminiQuotaTests.violation('RequestsPerDay', quotaValue='20')]), self.model)
-        gemini_quota.finish(self.key, self.model, reservation, failure=failure)
-        self.assertTrue(self.snapshot()['blocked'])
-        self.assertEqual(self.snapshot()['remaining_day'], 0)
-        self.assertIsNotNone(gemini_quota.reserve(self.key, self.model)[1])
-        gemini_quota.correct(self.key, self.model, self.values(requests_today=2, successful_today=1))
-        self.assertFalse(self.snapshot()['blocked'])
-        self.assertIsNone(gemini_quota.reserve(self.key, self.model)[1])
-
-    def test_manual_zero_limit_disables_until_corrected_without_fake_minute_timer(self):
-        row = gemini_quota.correct(self.key, self.model, self.values(rpm=0))
-        self.assertTrue(row['blocked'])
-        self.assertEqual(row['left_s'], 0)
-        self.assertIn('Нулевая квота RPM', gemini_quota.reserve(self.key, self.model)[1])
-        gemini_quota.correct(self.key, self.model, self.values())
-        self.assertIsNone(gemini_quota.reserve(self.key, self.model)[1])
-
-    def test_pacific_midnight_resets_day_but_keeps_minute(self):
-        from datetime import datetime, timezone
-        now = datetime(2026, 9, 18, 6, 59, 59, tzinfo=timezone.utc).timestamp()
-        with patch.object(gemini_quota.time, 'time', return_value=now):
-            gemini_quota.correct(self.key, self.model, self.values(requests_today=20, successful_today=20))
-            self.assertEqual(self.snapshot()['remaining_day'], 0)
-        with patch.object(gemini_quota.time, 'time', return_value=now + 2):
-            row = self.snapshot()
-            self.assertEqual((row['requests_today'], row['successful_today'], row['remaining_day']), (0, 0, 20))
-
-    def test_old_daily_error_received_after_midnight_does_not_block_new_day(self):
-        from datetime import datetime, timezone
-        now = datetime(2026, 9, 18, 6, 59, 59, tzinfo=timezone.utc).timestamp()
-        with patch.object(gemini_quota.time, 'time', return_value=now):
-            reservation, error = gemini_quota.reserve(self.key, self.model)
-        with patch.object(gemini_quota.time, 'time', return_value=now + 2):
-            failure = key_pool._classify_gemini(GeminiQuotaTests.api_error(details=[
-                GeminiQuotaTests.violation('RequestsPerDay', quotaValue='20')]), self.model)
-            gemini_quota.finish(self.key, self.model, reservation, failure=failure)
-            row = self.snapshot()
-            self.assertFalse(row['blocked'])
-            self.assertEqual(row['remaining_day'], 20)
-
-    def test_pacific_reset_without_windows_tzdata_handles_dst_transition_day(self):
-        from datetime import datetime, timezone
-        now = datetime(2026, 3, 8, 9, tzinfo=timezone.utc).timestamp()
-        with patch.object(gemini_budget.core, 'ZoneInfo', side_effect=RuntimeError('нет tzdata')):
-            day, reset = gemini_quota._calendar(now)
-        self.assertEqual(day, '2026-03-08')
-        self.assertEqual(reset, datetime(2026, 3, 9, 7, tzinfo=timezone.utc).timestamp())
-
-    def test_two_processes_cannot_both_take_last_daily_request(self):
-        import subprocess
-        from concurrent.futures import ThreadPoolExecutor
-        gemini_quota.correct(self.key, self.model, self.values(requests_today=19, successful_today=19))
-        code = ('import sys,json,gemini_quota; gemini_quota.USAGE_FILE=sys.argv[1]; '
-                'print(json.dumps(gemini_quota.reserve(sys.argv[2], "gemini-3.8-flash")))')
-        def reserve_in_process(_):
-            result = subprocess.run([sys.executable, '-X', 'utf8', '-c', code, self.path, self.key],
-                                    capture_output=True, text=True, encoding='utf-8', check=True, timeout=20)
-            return json.loads(result.stdout)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(reserve_in_process, range(2)))
-        self.assertEqual(sum(result[0] is not None for result in results), 1)
-        row = self.snapshot()
-        self.assertEqual((row['requests_today'], row['reserved_day'], row['remaining_day']), (19, 1, 0))
-
-    def test_edit_does_not_erase_inflight_request_or_apply_old_error_pause(self):
-        reservation, error = gemini_quota.reserve(self.key, self.model, 50)
-        gemini_quota.correct(self.key, self.model, self.values())
-        row = self.snapshot()
-        self.assertEqual((row['requests_today'], row['reserved_day']), (0, 1))
-        gemini_quota.finish(self.key, self.model, reservation, success=True, failure={
-            'kind': 'quota', 'until': gemini_quota.time.time() + 10000, 'reason': 'old error'})
-        row = self.snapshot()
-        self.assertEqual((row['successful_today'], row['requests_today'], row['in_flight']), (1, 1, 0))
-        self.assertFalse(row['blocked'])
-
-    def test_generation_pool_skips_exhausted_key_and_stores_real_prompt_usage(self):
-        keys = [{'id': name, 'label': name, 'key': 'fake-' + name, 'provider': 'gemini', 'enabled': True}
-                for name in ('a', 'b')]
-        gemini_quota.correct(keys[0]['key'], self.model, self.values(requests_today=20, successful_today=20))
-        state = {key['id']: key_pool._blank_state() for key in keys}
-        calls = []
-        def request(client):
-            calls.append(client)
-            return SimpleNamespace(usage_metadata=SimpleNamespace(prompt_token_count=123, total_token_count=150))
-        with patch.object(key_pool, '_keys', keys), patch.object(key_pool, '_state', state), \
-             patch.object(key_pool, '_cursor', 0), patch.object(key_pool, '_get_client', side_effect=lambda k: k['id']):
-            result, error = key_pool.call_with_rotation(request, model='models/' + self.model, usage_fn=lambda r: 150,
-                                                       try_all_keys_on_error=True, input_tokens_estimate=50)
-        self.assertIsNone(error)
-        self.assertEqual(calls, ['b'])
-        row = self.snapshot(key=keys[1]['key'])
-        self.assertEqual((row['requests_today'], row['successful_today'], row['input_tokens_last_minute']), (1, 1, 123))
-
     def test_table_routes_apply_correction_without_telegram_or_secrets(self):
-        keys = [{'id': 'a', 'label': 'Тест', 'key': self.key, 'provider': 'gemini', 'enabled': True}]
-        with patch.object(key_pool, '_keys', keys), patch.object(key_pool, '_state', {'a': key_pool._blank_state()}), \
-             patch.object(events, 'publish'):
+        with patch.object(events, 'publish'):
             client = main.app.test_client()
-            result = client.post('/api/gemini/usage/correct', json={'key_id': 'a', 'model': self.model,
+            result = client.post('/api/gemini/usage/correct', json={'key_id': self.key_id, 'model': self.model,
                 'values': self.values(requests_today=20, successful_today=20)})
             self.assertEqual(result.status_code, 200)
             result = client.get('/api/gemini/usage')
             self.assertEqual(result.status_code, 200)
             self.assertNotIn(self.key, result.get_data(as_text=True))
             self.assertEqual(len(result.json['keys'][0]['gemini_usage']),
-                             sum(map(gemini_quota.has_free_quota, gemini_quota.CHAT_MODEL_IDS)))
+                             sum(map(gemini_budget.has_free_quota, gemini_budget.CHAT_MODEL_IDS)))
             self.assertIn(self.model, result.json['blocked_models'])
-            result = client.post('/api/gemini/usage/correct', json={'key_id': 'a', 'model': self.model,
+            result = client.post('/api/gemini/usage/correct', json={'key_id': self.key_id, 'model': self.model,
                 'values': self.values(requests_today=3, successful_today=2)})
             self.assertEqual(result.status_code, 200)
             self.assertNotIn(self.model, client.get('/api/gemini/usage').json['blocked_models'])
             self.assertEqual(client.post('/api/gemini/usage/correct', json={'key_id': 'missing',
                 'model': self.model, 'values': self.values()}).json['status'], 'error')
 
-    def test_independent_projects_share_user_state_without_importing_this_app(self):
-        import subprocess
-        package_root = str(Path(gemini_budget.__file__).resolve().parent.parent)
-        environment = dict(os.environ, GEMINI_BUDGET_DIR=self.directory.name, PYTHONPATH=package_root)
-        self.assertEqual(gemini_budget.state_path().name, 'state.json')
-        target = str(Path(self.directory.name) / 'state.json')
-        gemini_budget.correct(self.key, self.model, self.values(requests_today=19, successful_today=19),
-                              state_file=target)
-        code = ('import json,sys,gemini_budget as gb; '
-                'rid,error=gb.reserve(sys.argv[1],sys.argv[2]); '
-                'gb.finish(sys.argv[1],sys.argv[2],rid,success=True,input_tokens=12); '
-                'print(json.dumps({"accepted":rid is not None,"row":gb.status(sys.argv[1],sys.argv[2]),'
-                '"app_imported":any(m in sys.modules for m in '
-                '("flask","telethon","instance_paths","shared_storage","gemini_quota"))}))')
-        results = []
-        for project in ('project_a', 'project_b'):
-            cwd = Path(self.directory.name) / project
-            cwd.mkdir()
-            result = subprocess.run([sys.executable, '-X', 'utf8', '-c', code, self.key, self.model],
-                                    cwd=cwd, env=environment, capture_output=True, text=True,
-                                    encoding='utf-8', check=True, timeout=20)
-            results.append(json.loads(result.stdout))
-        self.assertEqual([r['accepted'] for r in results], [True, False])
-        self.assertEqual([r['row']['remaining_day'] for r in results], [0, 0])
-        self.assertFalse(any(r['app_imported'] for r in results))
-
-    def test_external_catalog_copies_defaults_and_returns_shared_key_overrides(self):
-        models = gemini_budget.free_models()
-        self.assertEqual({row['id'] for row in models},
-                         {model for model in gemini_quota.CHAT_MODEL_IDS if gemini_quota.has_free_quota(model)})
-        self.assertEqual(len(models), 11)
-        self.assertEqual(len(gemini_budget.free_models(task='tts')), 2)
-        self.assertEqual(len(gemini_budget.free_models(task='transcription')), 2)
-        self.assertEqual(len(gemini_budget.models()), 18)
-        models[0]['limits']['rpd'] = 9999
-        self.assertEqual(gemini_budget.limits(models[0]['id'])['rpd'], 20)
-        gemini_budget.correct(self.key, self.model, self.values(rpm=7, rpd=32), state_file=self.path)
-        self.assertEqual(gemini_budget.limits(self.model, self.key, state_file=self.path)['rpm'], 7)
-        row = next(r for r in gemini_budget.free_models(self.key, state_file=self.path) if r['id'] == self.model)
-        self.assertEqual(row['limits']['rpd'], 32)
-
-    def test_legacy_migration_keeps_usage_and_deduplicates_repeat_and_copied_sources(self):
-        import shutil
-        legacy = Path(self.directory.name) / 'legacy.json'
-        copied = Path(self.directory.name) / 'copied.json'
-        gemini_budget.correct(self.key, self.model, self.values(requests_today=6, successful_today=5),
-                              state_file=legacy)
-        rid, _ = gemini_budget.reserve(self.key, self.model, 10, state_file=legacy)
-        gemini_budget.finish(self.key, self.model, rid, success=True, input_tokens=20, state_file=legacy)
-        shutil.copyfile(legacy, copied)
-        self.assertTrue(gemini_budget.import_legacy(legacy, state_file=self.path))
-        self.assertFalse(gemini_budget.import_legacy(legacy, state_file=self.path))
-        self.assertTrue(gemini_budget.import_legacy(copied, state_file=self.path))
-        row = self.snapshot()
-        self.assertEqual((row['requests_today'], row['successful_today'], row['requests_last_minute']), (7, 7, 1))
-        self.assertEqual(row['input_tokens_last_minute'], 20)
-        self.assertTrue(legacy.exists())
-        self.assertNotIn(self.key, Path(self.path).read_text(encoding='utf-8'))
-
-    def test_adapter_migrates_old_project_ledger_into_default_shared_state(self):
-        directory = Path(self.directory.name) / 'global'
-        target = str(directory / 'state.json')
-        legacy = Path(self.directory.name) / 'legacy.json'
-        gemini_budget.correct(self.key, self.model, self.values(requests_today=11, successful_today=10),
-                              state_file=legacy)
-        with patch.dict(os.environ, {'GEMINI_BUDGET_DIR': str(directory)}), \
-             patch.object(gemini_quota, 'USAGE_FILE', target), \
-             patch.object(gemini_quota, 'LEGACY_FILE', str(legacy)):
-            row = self.snapshot()
-            self.assertEqual((row['requests_today'], row['remaining_day']), (11, 9))
-            gemini_quota.correct(self.key, self.model, self.values(requests_today=3, successful_today=2))
-            self.assertEqual(self.snapshot()['requests_today'], 3)
+    def test_save_keys_keeps_masked_secrets_and_legacy_file_is_imported_once(self):
+        legacy = Path(STATE_ROOT) / 'legacy_api_keys.json'
+        legacy.write_text(json.dumps({'keys': [{'id': 'old', 'key': 'old-gemini-key', 'provider': 'gemini',
+                                                'label': 'Старый'}]}), encoding='utf-8')
+        with patch.object(key_pool, 'API_KEYS_FILE', str(legacy)), patch.object(events, 'publish'), \
+             main.app.test_client() as client:
+            ids = {k['label']: k['id'] for k in key_pool.load_keys()}
+            self.assertEqual(set(ids), {'Тест', 'Старый'})
+            masked = client.get('/api/keys').json['keys'][0]['masked']
+            response = client.post('/api/keys/save', json={'keys': [
+                {'id': ids['Тест'], 'key': masked, 'label': 'Переименован', 'enabled': True, 'provider': 'gemini'},
+                {'key': 'sk-proj-new', 'label': 'OpenAI', 'provider': 'openai'}]})
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(ai_router.keys.secret(ids['Тест']), self.key)
+            self.assertEqual(ai_router.keys.get(ids['Тест'])['label'], 'Переименован')
+            self.assertEqual(ai_router.keys.secrets('openai'), ['sk-proj-new'])
+            self.assertEqual({k['label'] for k in key_pool.load_keys()}, {'Переименован', 'OpenAI'})
 
 
 class AutoFallbackTests(unittest.TestCase):
     def test_transport_deadline_is_forwarded_to_both_providers(self):
+        fresh_state()
+        ai_router.keys.add('gemini', 'fake-gemini')
+        ai_router.keys.add('openai', 'sk-proj-fake')
         history = [{'role': 'user', 'parts': [{'text': 'привет'}]}]
+        captured = []
+        gemini = SimpleNamespace(models=SimpleNamespace(
+            generate_content=lambda **kw: captured.append(kw['config'].http_options) or gemini_reply()))
+        openai_client = SimpleNamespace(responses=SimpleNamespace(
+            create=lambda **kw: captured.append(kw['timeout']) or openai_reply()))
         with tempfile.TemporaryDirectory() as temp_dir, \
              patch.object(gemini_utils, 'GENERATION_LOG_FILE', str(Path(temp_dir) / 'generation.log')), \
-             patch.object(key_pool, 'is_configured', return_value=True), \
-             patch.object(gemini_utils, '_check_openai_budget', return_value=None), \
-             patch.object(providers, 'budget', return_value=None):
-            client = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: None),
-                responses=SimpleNamespace(create=lambda **kw: None))
-            captured = []
-            def rotation(fn, **kw):
-                fn(client)
-                self.assertNotIn('request_timeout_s', kw)
-                return None, 'test-no-api'
-            client.models.generate_content = lambda **kw: captured.append(kw['config'].http_options)
-            client.responses.create = lambda **kw: captured.append(kw['timeout'])
-            with patch.object(key_pool, 'call_with_rotation', side_effect=rotation):
-                for model in ('gemini-3.8-flash', 'gpt-5.4-mini'):
-                    gemini_utils.generate_chat_reply_original(model, 'роль', history, request_timeout_s=17)
-            self.assertEqual(captured[0].timeout, 17000)
-            self.assertEqual(captured[0].retry_options.attempts, 1)
-            self.assertEqual(captured[1], 17)
+             fake_clients(**{'fake-gemini': gemini, 'sk-proj-fake': openai_client}):
+            for model in ('gemini-3.8-flash', 'gpt-5.4-mini'):
+                gemini_utils.generate_chat_reply_original(model, 'роль', history, request_timeout_s=17)
+        self.assertEqual(captured[0].timeout, 17000)
+        self.assertEqual(captured[0].retry_options.attempts, 1)
+        self.assertEqual(captured[1], 17)
 
     def test_custom_order_restarts_at_first_model_and_falls_back_after_all_keys(self):
         import threading
+        fresh_state()
+        ai_router.keys.add('gemini', 'fake-a', label='a')
+        ai_router.keys.add('gemini', 'fake-b', label='b')
         calls = []
-        keys = [{'id': name, 'label': name, 'key': 'fake-' + name, 'provider': 'gemini', 'enabled': True}
-                for name in ('a', 'b')]
-        state = {key['id']: key_pool._blank_state() for key in keys}
-        current_model = ['']
+
+        def client(label):
+            def generate_content(**kw):
+                calls.append((kw['model'], label))
+                if kw['model'] == 'gemini-first':
+                    raise gemini_api_error(503, message='High capacity')
+                return gemini_reply()
+            return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+
         history = [{'role': 'user', 'parts': [{'text': 'Привет'}]}]
-        def request(client):
-            calls.append((current_model[0], client))
-            if current_model[0] == 'gemini-first':
-                raise GeminiQuotaTests.api_error(503, message='High capacity')
-            return 'ответ'
-        def generate_fn(**kw):
-            current_model[0] = kw['model_name']
-            return key_pool.call_with_rotation(request, model=kw['model_name'],
-                try_all_keys_on_error=kw['try_all_keys_on_error'], stop_event=kw['stop_event'])
-        with patch.object(key_pool, '_keys', keys), patch.object(key_pool, '_state', state), \
-             patch.object(key_pool, '_cursor', 0), patch.object(key_pool, '_get_client', side_effect=lambda k: k['id']), \
-             patch.object(events, 'publish'):
+        with tempfile.TemporaryDirectory() as temp_dir, \
+             patch.object(gemini_utils, 'GENERATION_LOG_FILE', str(Path(temp_dir) / 'generation.log')), \
+             fake_clients(**{'fake-a': client('a'), 'fake-b': client('b')}), patch.object(events, 'publish'):
             for _ in range(2):
                 result = model_fallbacks.generate({'auto_fallback_enabled': True,
                     'auto_fallback_models': ['gemini-first', 'gemini-second']}, 'ignored', 'роль', history,
-                    100, lambda *a, **kw: None, threading.Event(), generate_fn, gemini_utils.build_generation_config)
+                    100, lambda *a, **kw: None, threading.Event(), gemini_utils.generate_chat_reply_original,
+                    gemini_utils.build_generation_config)
                 self.assertEqual(result, ('ответ', None, 'gemini-second'))
         self.assertEqual(calls, [('gemini-first', 'a'), ('gemini-first', 'b'), ('gemini-second', 'a'),
                                  ('gemini-first', 'b'), ('gemini-first', 'a'), ('gemini-second', 'b')])
 
     def test_free_openai_budget_skips_large_and_uses_mini_even_when_paid_overage_on(self):
         import threading
+        import openai_budget
+        fresh_state()
+        ai_router.keys.add('openai', 'sk-proj-fake')
+        openai_budget.record('gpt-5.4', 250_000, 0)
         attempted = []
-        budget = SimpleNamespace(estimate_tokens=lambda *a, **kw: 2000,
-            can_spend=lambda model, estimate: (model != 'gpt-5.4', {'reason': 'нет запаса бесплатных токенов'}))
-        def generate_fn(**kw):
-            attempted.append((kw['model_name'], kw['config']))
-            return 'готово', None
-        with patch.object(providers, 'budget', return_value=budget), patch.object(events, 'publish'):
+        fake = SimpleNamespace(responses=SimpleNamespace(
+            create=lambda **kw: attempted.append(kw['model']) or openai_reply('готово')))
+        with tempfile.TemporaryDirectory() as temp_dir, \
+             patch.object(gemini_utils, 'GENERATION_LOG_FILE', str(Path(temp_dir) / 'generation.log')), \
+             fake_clients(**{'sk-proj-fake': fake}), patch.object(events, 'publish'):
             result = model_fallbacks.generate({'auto_fallback_enabled': True,
                 'auto_fallback_models': ['gpt-5.4', 'gpt-5.4-mini'], 'allow_paid_overage': True}, 'ignored',
                 'роль', [{'role': 'user', 'parts': [{'text': 'привет'}]}], 100, lambda *a, **kw: None,
-                threading.Event(), generate_fn, gemini_utils.build_generation_config)
+                threading.Event(), gemini_utils.generate_chat_reply_original, gemini_utils.build_generation_config)
         self.assertEqual(result, ('готово', None, 'gpt-5.4-mini'))
-        self.assertEqual(len(attempted), 1)
-        self.assertFalse(attempted[0][1]['allow_paid_overage'])
-        self.assertTrue(attempted[0][1]['strict_free_budget'])
+        self.assertEqual(attempted, ['gpt-5.4-mini'])
 
     def test_all_errors_empty_replies_and_stop_never_stall_inside_chain(self):
         import threading

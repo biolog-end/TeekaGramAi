@@ -1,12 +1,12 @@
 """AI-описание стикеров: пачками, из истории чата.
 
-Описанные стикеры получают codename и сразу появляются в списке «Активные» — включать
+Описанные стикеры получают codename и сразу появляются в списке «Активные» - включать
 их персонажу или нет, решает пользователь галочкой. Карантин описатель не трогает:
 карантинные стикеры модель картинками не получает, их описывают руками в модалке.
-Если модель отказалась описывать пачку — вся пачка уходит в карантин, как и при
+Если модель отказалась описывать пачку - вся пачка уходит в карантин, как и при
 отказе в обычной генерации.
 
-Модель просят прислать JSON — так проще разбирать, чем текст. Если она вернёт что-то
+Модель просят прислать JSON - так проще разбирать, чем текст. Если она вернёт что-то
 не то, мы это увидим в logs/sticker_ai.log; такой стикер просто останется без описания.
 """
 
@@ -28,23 +28,23 @@ from shared_storage import locked, read_json, write_json
 STICKER_AI_LOG = "logs/sticker_ai.log"
 STICKER_AI_SETTINGS_FILE = "data/sticker_ai_settings.json"
 
-# По одному запросу — не больше, иначе легко улететь в квоту 429 и в лимит контекста.
+# По одному запросу - не больше, иначе легко улететь в квоту 429 и в лимит контекста.
 BATCH_SIZE = 12
 DISCOVERY_TTL_SECONDS = 60 * 60
 _discovery_cache = {}
 
 DEFAULT_DESCRIBER_SYSTEM_PROMPT = """
-Ты — оценщик и каталогизатор стикеров TeekaGramAi.
+Ты - оценщик и каталогизатор стикеров TeekaGramAi.
 
 Как стикеры устроены в программе:
 - команда sticker(codename) выбирает случайный Telegram-стикер из записи codename;
-- у одного codename может быть несколько разных sticker_id — это варианты одной реакции для разнообразия;
+- у одного codename может быть несколько разных sticker_id - это варианты одной реакции для разнообразия;
 - «пак» программы объединяет близкие codenames общим префиксом и имеет собственное описание;
 - команды ручного скрипта: набор(pack_name) создаёт пак, описание(pack_name) задаёт его контекст,
   а пара «медиа-стикер → codename» добавляет вариант в запись;
-- sticker_id и sticker_set_id после каждого медиа — реальные идентификаторы Telegram, не выдумывай их;
-- telegram_pack_title / telegram_pack_short_name — название и короткая ссылка набора в Telegram,
-  emoji — эмодзи, привязанный к конкретному стикеру.
+- sticker_id и sticker_set_id после каждого медиа - реальные идентификаторы Telegram, не выдумывай их;
+- telegram_pack_title / telegram_pack_short_name - название и короткая ссылка набора в Telegram,
+  emoji - эмодзи, привязанный к конкретному стикеру.
 
 Тебе будут даны каталог существующих паков, эталонные примеры и новые стикеры.
 Эталонные примеры придут следующими отдельными сообщениями: сначала настоящее медиа стикера,
@@ -92,7 +92,7 @@ def _log(msg):
 
 
 def _parse_json(text):
-    """Модели любят обернуть JSON в ```json``` — вычленяем его сами."""
+    """Модели любят обернуть JSON в ```json``` - вычленяем его сами."""
     if not text:
         return None
     match = re.search(r'\{[\s\S]*\}', text)
@@ -107,7 +107,7 @@ def _parse_json(text):
 
 def _pick_model(chat_model_name):
     """Для описания стикеров нужна vision-модель. У Gemini это flash-lite (дёшево);
-    OpenAI mini/nano тоже понимают картинки, но платно — берём Gemini как дефолт."""
+    OpenAI mini/nano тоже понимают картинки, но платно - берём Gemini как дефолт."""
     if providers.provider_for_model(chat_model_name) == 'gemini':
         return chat_model_name or providers.default_model('gemini')
     import key_pool
@@ -128,11 +128,11 @@ def _catalog_text(data):
     pack_names = sorted(name for name, record in data.items()
                         if not record.get('stickers') and not name.startswith(sticker_store.QUARANTINE_PREFIX))
     for name in pack_names:
-        lines.append(f"Пак программы **{name}** — {data[name].get('description') or 'без описания'}")
+        lines.append(f"Пак программы **{name}** - {data[name].get('description') or 'без описания'}")
     has_other = any(record.get('stickers') and _pack_name(name, data) == 'остальные'
                     for name, record in data.items())
     if has_other:
-        lines.append('Пак программы **остальные** — стикеры без отдельного объявленного пака.')
+        lines.append('Пак программы **остальные** - стикеры без отдельного объявленного пака.')
     for codename, record in sorted(data.items()):
         if codename.startswith(sticker_store.QUARANTINE_PREFIX) or not record.get('stickers'):
             continue
@@ -143,11 +143,11 @@ def _catalog_text(data):
                                   if item.get('set_short_name')})
         emojis = sorted({str(item.get('emoji')) for item in record['stickers'] if item.get('emoji')})
         lines.append(f"- pack={_pack_name(codename, data)}; codename={codename}; "
-                     f"description={record.get('description') or '—'}; sticker_ids={','.join(ids) or '—'}; "
-                     f"telegram_set_ids={','.join(set_ids) or '—'}; "
-                     f"telegram_pack_titles={','.join(set_titles) or '—'}; "
-                     f"telegram_pack_short_names={','.join(set_short_names) or '—'}; "
-                     f"emojis={''.join(emojis) or '—'}")
+                     f"description={record.get('description') or '-'}; sticker_ids={','.join(ids) or '-'}; "
+                     f"telegram_set_ids={','.join(set_ids) or '-'}; "
+                     f"telegram_pack_titles={','.join(set_titles) or '-'}; "
+                     f"telegram_pack_short_names={','.join(set_short_names) or '-'}; "
+                     f"emojis={''.join(emojis) or '-'}")
     return '\n'.join(lines)
 
 
@@ -227,7 +227,7 @@ async def _reference_history(data, telegram_utils_module, source_messages=None, 
             continue
         history.append({'role': 'user', 'parts': [media, {'text':
             f"ЭТАЛОН: codename={entry['codename']}; pack={entry['pack_name']}; "
-            f"description={entry.get('description') or '—'}; {_telegram_metadata_text(entry)}"}]})
+            f"description={entry.get('description') or '-'}; {_telegram_metadata_text(entry)}"}]})
     return history
 
 
@@ -235,7 +235,7 @@ async def _describe_batch(batch, model_name, telegram_utils_module, system_promp
                           catalog_text, reference_history):
     """Один вызов модели: batch = список {id, access_hash, index}.
 
-    Возвращает (dict id → {codename, description, pack}, refused): refused=True —
+    Возвращает (dict id → {codename, description, pack}, refused): refused=True -
     модель ответила отказом, пачку надо в карантин.
     """
     history = list(reference_history)
@@ -531,7 +531,7 @@ def _apply_descriptions(described, source_by_id=None):
 async def describe_from_chat(chat_id, chat_model_name, limit=100, system_prompt=None,
                              reference_ids=None, candidate_ids=None):
     """Второй шаг UI: описывает только выбранные после поиска стикеры."""
-    import telegram_utils   # локальный импорт — telegram_utils сам подтягивает store
+    import telegram_utils   # локальный импорт - telegram_utils сам подтягивает store
     wanted = []
     for value in candidate_ids or []:
         try:
@@ -575,7 +575,7 @@ async def describe_from_chat(chat_id, chat_model_name, limit=100, system_prompt=
     if not unknown:
         return None, "Найденные стикеры больше недоступны. Выполните поиск ещё раз."
 
-    _log(f"\n=== describe_from_chat({chat_id}) — {len(unknown)} новых стикеров ===")
+    _log(f"\n=== describe_from_chat({chat_id}) - {len(unknown)} новых стикеров ===")
     model_name = _pick_model(chat_model_name)
     described_total = 0
     quarantined_total = 0

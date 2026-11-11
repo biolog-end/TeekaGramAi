@@ -18,7 +18,7 @@
     function scrollToBottom(smooth) {
         const box = $('chat-scroll');
         if (!box) return;
-        // 'auto' унаследовал бы scroll-behavior: smooth из CSS — при открытии страницы чат
+        // 'auto' унаследовал бы scroll-behavior: smooth из CSS - при открытии страницы чат
         // должен стоять внизу сразу, без прокрутки на глазах.
         box.scrollTo({ top: box.scrollHeight, behavior: smooth ? 'smooth' : 'instant' });
     }
@@ -203,6 +203,8 @@
             setConnection(true);
             scheduleReload();
             AutoActivity.refresh();
+            try { Calls.refresh(); } catch (e) {}
+            Schedule.load();
             // Восстановление статуса после пропущенных событий при потере связи.
             const version = autoStatusVersion;
             App.get(C.urls.autoStatus).then(function (state) {
@@ -212,6 +214,10 @@
         }
         if (type === 'auto_activity') {
             AutoActivity.receive(data);
+            return;
+        }
+        if (type === 'scheduled') {
+            Schedule.receive(data);
             return;
         }
         if (type === 'cluster_active_chat') {
@@ -237,9 +243,17 @@
             KeyManager.applyStatus(data);
             return;
         }
+        if (type === 'scattered_mode') {
+            Scattered.applyStatus(data);
+            return;
+        }
+        if (type === 'character_memory') {
+            receiveMemory(data);
+            return;
+        }
         if (type === 'stickers') {
             // Модель отказалась из-за стикеров-картинок: они ушли в карантин, история
-            // теперь показывает их текстом — как и получит модель.
+            // теперь показывает их текстом - как и получит модель.
             const n = (data.quarantined || []).length;
             if (n) App.toast('Модель ответила отказом. В карантин ушло стикеров: ' + n + '. Повторяю без картинок.', 'warning');
             scheduleReload();
@@ -254,6 +268,10 @@
             if (data.state === 'error' && data.source === 'auto') {
                 App.toast('Авто-режим: ' + (data.message || 'ошибка генерации'), 'error');
             }
+        }
+        if (type === 'call') {
+            Calls.applyState(data);
+            return;
         }
     }
 
@@ -287,7 +305,10 @@
     async function toggleAuto() {
         if (C.autoStatus === 'active') {
             const data = await App.post(C.urls.stopAuto, {});
-            if (data) setAutoStatus(data.auto_mode_status || 'inactive');
+            if (data) {
+                setAutoStatus(data.auto_mode_status || 'inactive');
+                if (data.scattered) Scattered.applyStatus(data.scattered);
+            }
             return;
         }
         if (!C.hasCharacter) {
@@ -295,8 +316,149 @@
             return;
         }
         const data = await App.post(C.urls.startAuto, {});
-        if (data) setAutoStatus(data.auto_mode_status || 'active');
+        if (data) {
+            setAutoStatus(data.auto_mode_status || 'active');
+            if (data.scattered) Scattered.applyStatus(data.scattered);
+        }
     }
+
+    /* ==================== Разрозненный режим ==================== */
+    // Когда режим включён на этом чате в настройках, страница подменяет обычный
+    // список сообщений на «панель наблюдения»: те чаты, с кем сейчас переписка.
+    const Scattered = (function () {
+        const view = { el: null, empty: null, grid: null };
+        let statusData = (C.scattered && C.scattered.config) ? C.scattered : { state: 'inactive', config: { enabled: false }, active: [], waiting: [] };
+        let pollTimer = null;
+        let refreshing = false;
+
+        function config() { return statusData.config || {}; }
+
+        function running() { return statusData.state === 'active' || statusData.state === 'stopping'; }
+
+        function overlayOn() { return !!config().enabled; }
+
+        function applyView() {
+            if (!view.el) { view.el = $('scattered-view'); view.empty = $('scattered-view-empty'); view.grid = $('scattered-view-grid'); }
+            const scroll = $('chat-scroll');
+            if (!overlayOn()) {
+                view.el.hidden = true; scroll.hidden = false; view.grid.replaceChildren();
+                return;
+            }
+            scroll.hidden = true; view.el.hidden = false;
+            const active = statusData.active || [];
+            if (!running() || !active.length) {
+                view.empty.hidden = false; view.grid.hidden = true; view.grid.replaceChildren();
+                return;
+            }
+            view.empty.hidden = true; view.grid.hidden = false;
+            view.grid.dataset.count = String(Math.min(active.length, 4));
+        }
+
+        function renderChats(chats) {
+            if (!view.grid) return;
+            const existing = new Map();
+            view.grid.querySelectorAll('.scattered-panel').forEach(function (panel) {
+                existing.set(panel.dataset.chatId, panel);
+            });
+            const wanted = new Set();
+            chats.forEach(function (chat) {
+                const key = String(chat.id);
+                wanted.add(key);
+                let panel = existing.get(key);
+                if (!panel) {
+                    panel = document.createElement('article');
+                    panel.className = 'scattered-panel';
+                    panel.dataset.chatId = key;
+                    const head = document.createElement('header');
+                    head.className = 'scattered-panel-head';
+                    const link = document.createElement('a');
+                    link.className = 'scattered-panel-name';
+                    link.href = C.urls.chatPageTemplate.replace('987654321', key);
+                    link.textContent = chat.name;
+                    head.appendChild(link);
+                    const idBadge = document.createElement('span');
+                    idBadge.className = 'scattered-panel-id';
+                    idBadge.textContent = '#' + key;
+                    head.appendChild(idBadge);
+                    panel.appendChild(head);
+                    const body = document.createElement('div');
+                    body.className = 'scattered-panel-scroll';
+                    panel.appendChild(body);
+                    view.grid.appendChild(panel);
+                }
+                const body = panel.querySelector('.scattered-panel-scroll');
+                if (chat.error) {
+                    body.textContent = 'Не удалось загрузить: ' + chat.error;
+                } else if (body.dataset.html !== chat.html) {
+                    body.dataset.html = chat.html;
+                    body.innerHTML = chat.html;
+                    body.scrollTop = body.scrollHeight;
+                }
+            });
+            existing.forEach(function (panel, key) {
+                if (!wanted.has(key)) panel.remove();
+            });
+        }
+
+        async function refresh() {
+            if (!overlayOn() || refreshing) return;
+            refreshing = true;
+            try {
+                const data = await App.get(C.urls.scatteredActive);
+                if (data && data.chats) renderChats(data.chats);
+            } finally { refreshing = false; }
+        }
+
+        function schedulePolling() {
+            clearInterval(pollTimer);
+            if (overlayOn() && running()) {
+                pollTimer = setInterval(refresh, 5000);
+            }
+        }
+
+        function applyStatus(data) {
+            if (!data) return;
+            statusData = Object.assign({}, statusData, data);
+            applyView(); schedulePolling();
+            if (overlayOn()) refresh();
+            const badge = $('auto-badge');
+            const button = $('auto-toggle');
+            const chatState = statusData.state;
+            if (overlayOn() && chatState) {
+                if (chatState === 'active') {
+                    setAutoStatus('active');
+                    if (statusData.chats) {
+                        badge.innerHTML = '';
+                        const dot = document.createElement('span'); dot.className = 'dot';
+                        badge.appendChild(dot);
+                        badge.appendChild(document.createTextNode('разрозненный: ' + statusData.chats + ' чат.'));
+                    }
+                    button.textContent = 'Остановить разрозненный';
+                } else if (chatState === 'stopping') {
+                    setAutoStatus('stopping');
+                    button.textContent = 'Останавливается';
+                } else {
+                    setAutoStatus('inactive');
+                    button.textContent = 'Включить разрозненный';
+                }
+            }
+        }
+
+        function initModalSync() {
+            const scattered = $('scattered_chatting_enabled');
+            const cluster = $('cluster_chatting_enabled');
+            if (!scattered) return;
+            scattered.addEventListener('change', function () {
+                if (scattered.checked && cluster && cluster.checked) cluster.checked = false;
+            });
+            if (cluster) cluster.addEventListener('change', function () {
+                if (cluster.checked && scattered.checked) scattered.checked = false;
+            });
+        }
+
+        return { applyStatus: applyStatus, refresh: refresh, initModalSync: initModalSync,
+                 running: running, overlayOn: overlayOn, config: config, status: function () { return statusData; } };
+    })();
 
     /* ==================== Выбор модели ==================== */
 
@@ -333,7 +495,7 @@
 
     function priceLabel(id) {
         const found = models.find(function (m) { return m.id === id; });
-        return found ? found.price : 'нет в каталоге цен — цена неизвестна';
+        return found ? found.price : 'нет в каталоге цен - цена неизвестна';
     }
 
     function blockedInfo(id) {
@@ -397,7 +559,7 @@
         const hint = $('model-price');
         const value = $('model-input').value.trim();
         hint.classList.remove('warn');
-        // Пока список не пришёл, судить о цене нечем — не пугаем «нет в каталоге».
+        // Пока список не пришёл, судить о цене нечем - не пугаем «нет в каталоге».
         if (!value || !models.length) { hint.textContent = ''; return; }
         if (retiredModels[value]) {
             hint.textContent = retiredModels[value];
@@ -449,7 +611,7 @@
         if (currentProvider === 'gemini') {
             const help = document.createElement('div');
             help.className = 'combo-provider-note';
-            help.textContent = 'Бесплатные модели и квоты — из вашей таблицы AI Studio. Остатки общие для всех проектов с библиотекой gemini_budget; их можно исправить в «Лимитах Gemini». limit: 0 означает нулевую квоту. Доступ также зависит от проекта.';
+            help.textContent = 'Бесплатные модели и квоты - из вашей таблицы AI Studio. Остатки общие для всех проектов с библиотекой gemini_budget; их можно исправить в «Лимитах Gemini». limit: 0 означает нулевую квоту. Доступ также зависит от проекта.';
             list.appendChild(help);
         }
         if (!matched.length) {
@@ -578,7 +740,7 @@
 
         input.addEventListener('focus', function () { renderModelList(''); list.classList.add('open'); });
         input.addEventListener('input', function () {
-            // Вписали модель другого провайдера — переключаем вкладку сами.
+            // Вписали модель другого провайдера - переключаем вкладку сами.
             const provider = providerFor(input.value);
             if (provider !== currentProvider) setProvider(provider, { silent: true });
             renderModelList(input.value);
@@ -665,18 +827,35 @@
     /* ==================== Настройки ==================== */
 
     function initFallbackEditor() {
-        const field = $('auto_fallback_models');
-        if (!field) return;
+        initChainEditor({
+            field: 'auto_fallback_models', rows: 'fallback-rows', catalog: 'fallback-model-catalog',
+            add: 'fallback-add', preset: 'fallback-preset',
+            onPreset: function () { $('auto_fallback_enabled').checked = true; },
+        });
+    }
+
+    function initMemoryChainEditor() {
+        initChainEditor({
+            field: 'memory_model_chain', rows: 'memory-chain-rows', catalog: 'memory-model-catalog',
+            add: 'memory-chain-add', preset: 'memory-chain-preset',
+        });
+    }
+
+    // Редактор цепочки моделей: скрытая textarea (по модели в строке) + строки со стрелками.
+    // Кнопка схемы берёт цепочку по умолчанию из data-default-chain контейнера строк.
+    function initChainEditor(ids) {
+        const field = $(ids.field);
+        const rows = $(ids.rows);
+        if (!field || !rows) return;
         let chain = field.value.split(/[\s,;]+/).filter(Boolean);
         function render() {
             field.value = chain.join('\n');
-            const rows = $('fallback-rows');
             rows.replaceChildren();
             chain.forEach(function (model, index) {
                 const row = document.createElement('div'); row.className = 'fallback-row';
                 const number = document.createElement('span'); number.textContent = index + 1;
                 const input = document.createElement('input'); input.type = 'text'; input.value = model;
-                input.placeholder = 'Имя модели'; input.setAttribute('list', 'fallback-model-catalog');
+                input.placeholder = 'Имя модели'; input.setAttribute('list', ids.catalog);
                 input.setAttribute('aria-label', 'Модель ' + (index + 1));
                 input.addEventListener('input', function () { chain[index] = this.value.trim(); field.value = chain.join('\n'); });
                 row.appendChild(number); row.appendChild(input);
@@ -697,10 +876,11 @@
                 rows.appendChild(row);
             });
         }
-        $('fallback-add').addEventListener('click', function () { chain.push(''); render(); $('fallback-rows').lastChild.querySelector('input').focus(); });
-        $('fallback-preset').addEventListener('click', function () {
-            chain = ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite', 'gpt-5.4', 'gpt-5.4-mini'];
-            $('auto_fallback_enabled').checked = true; render();
+        $(ids.add).addEventListener('click', function () { chain.push(''); render(); rows.lastChild.querySelector('input').focus(); });
+        $(ids.preset).addEventListener('click', function () {
+            chain = (rows.dataset.defaultChain || '').split(',').filter(Boolean);
+            if (ids.onPreset) ids.onPreset();
+            render();
         });
         render();
     }
@@ -794,8 +974,34 @@
     async function saveSettings(action) {
         const payload = collectSettings();
         payload.save_action = action;
+
+        // Разрозненный режим лежит в отдельном файле - вытаскиваем его поля и шлём отдельно.
+        const scattered = {
+            enabled: !!payload.scattered_chatting_enabled,
+            max_threads: payload.scattered_max_threads || '1',
+            default_context: payload.scattered_default_context || '',
+            blacklist: payload.scattered_blacklist || '',
+        };
+        ['scattered_chatting_enabled', 'scattered_max_threads',
+         'scattered_default_context', 'scattered_blacklist'].forEach(function (name) { delete payload[name]; });
+        // Кластер и разрозненный несовместимы: чтобы избежать неоднозначного «оба
+        // включены», сохраняем разрозненный только когда кластер выключен.
+        if (scattered.enabled && payload.cluster_chatting_enabled) {
+            App.toast('Разрозненный и кластерный режимы не могут работать одновременно.', 'warning');
+            return;
+        }
+
         const data = await App.post(C.urls.saveSettings, payload);
         if (!data) return;
+        const scatteredData = await App.post(C.urls.scatteredSave, {
+            enabled: scattered.enabled ? 'true' : 'false',
+            max_threads: scattered.max_threads,
+            default_context: scattered.default_context,
+            blacklist: scattered.blacklist,
+        }, { successToast: false });
+        if (!scatteredData) return;
+        if (scatteredData.config) C.scattered = scatteredData;
+        Scattered.applyStatus(scatteredData);
         App.closeModal('settings-modal');
         // История показывает ровно то, что увидит модель, а настройки это меняют.
         reloadHistory({ force: true });
@@ -804,7 +1010,7 @@
     async function applyPreset(presetId) {
         const data = await App.post(C.urls.applyPreset, { preset_id: presetId });
         if (!data) return;
-        // Настройки изменились на сервере — перечитываем страницу настроек.
+        // Настройки изменились на сервере - перечитываем страницу настроек.
         setTimeout(function () { window.location.reload(); }, 600);
     }
 
@@ -818,7 +1024,45 @@
             if (field.name) payload[field.name] = field.value;
         });
         const data = await App.post(C.urls.saveCharacter, payload);
-        if (data) App.closeModal('character-modal');
+        if (!data) return;
+        // Сервер вернул память с записями, которые бот добавил, пока форма была открыта.
+        if (typeof data.memory_prompt === 'string') setMemoryText(data.memory_prompt);
+        App.closeModal('character-modal');
+    }
+
+    function setMemoryText(text) {
+        const memoryBox = $('memory_prompt');
+        const base = $('memory_prompt_base');
+        if (memoryBox) memoryBox.value = text;
+        if (base) base.value = text;
+    }
+
+    // Память, которую бот дописал в фоне. Поле, которое правят руками, не трогаем:
+    // при сохранении сервер сам сольёт правку с новыми записями по memory_prompt_base.
+    function receiveMemory(data) {
+        if (!C.characterId || data.character_id !== C.characterId) return;
+        const memoryBox = $('memory_prompt');
+        const base = $('memory_prompt_base');
+        if (!memoryBox || !base || memoryBox.value !== base.value) return;
+        setMemoryText(data.memory_prompt || '');
+    }
+
+    async function copyCharacter() {
+        const name = $('copy_character_name').value.trim();
+        if (!name) { App.toast('Введите имя копии.', 'warning'); return; }
+        const data = await App.post(C.urls.copyCharacter, { name: name });
+        if (!data) return;
+        App.closeModal('copy-character-modal');
+        setTimeout(function () { window.location.reload(); }, 600);
+    }
+
+    async function deleteCharacter() {
+        const name = $('character_name') ? $('character_name').value : '';
+        if (!confirm('Удалить персонажа «' + name + '» вместе с памятью и настройками во всех чатах? Отменить это нельзя.')) return;
+        const data = await App.post(C.urls.deleteCharacter, {});
+        if (!data) return;
+        App.closeModal('character-modal');
+        setTimeout(function () { window.location.reload(); }, 600);
     }
 
     async function createCharacter() {
@@ -829,6 +1073,61 @@
         // Сразу делаем нового персонажа активным в этом чате.
         await App.post(C.urls.setCharacter, { character_id: data.character_id }, { successToast: false });
         window.location.reload();
+    }
+
+    let draftDefaultsLoaded = false;
+    async function openCharacterDraft() {
+        App.closeModal('new-character-modal');
+        App.openModal('character-draft-modal');
+        if (draftDefaultsLoaded) return;
+        const data = await App.get(C.urls.draftDefaults);
+        if (!data) return;
+        $('draft_prompt').value = data.prompt || '';
+        $('draft_context_messages').value = data.context_messages || 400;
+        $('draft_include_audio').checked = !!data.include_audio;
+        $('draft_include_photo').checked = !!data.include_photo;
+        $('draft_include_video').checked = !!data.include_video;
+        $('draft_stickers_mode').value = data.stickers_mode || 'packs';
+        const select = $('draft_model');
+        select.innerHTML = '';
+        const models = data.models || [];
+        const preferred = data.model || '';
+        models.forEach(function (model) {
+            const option = document.createElement('option');
+            option.value = model.id;
+            option.textContent = model.label + (model.free_tier ? ' · бесплатная' : '');
+            select.appendChild(option);
+        });
+        if (preferred && models.some(function (m) { return m.id === preferred; })) {
+            select.value = preferred;
+        }
+        draftDefaultsLoaded = true;
+    }
+
+    async function draftCharacter() {
+        const button = $('draft-character');
+        const payload = {
+            prompt: $('draft_prompt').value,
+            context_messages: parseInt($('draft_context_messages').value, 10) || 400,
+            include_audio: $('draft_include_audio').checked,
+            include_photo: $('draft_include_photo').checked,
+            include_video: $('draft_include_video').checked,
+            stickers_mode: $('draft_stickers_mode').value,
+            model: $('draft_model').value,
+            target_hint: $('draft_target_hint').value.trim(),
+        };
+        button.disabled = true;
+        const original = button.textContent;
+        button.textContent = 'Генерирую…';
+        try {
+            const data = await App.post(C.urls.draftCharacter, payload);
+            if (!data) return;
+            await App.post(C.urls.setCharacter, { character_id: data.character_id }, { successToast: false });
+            window.location.reload();
+        } finally {
+            button.disabled = false;
+            button.textContent = original;
+        }
     }
 
     async function selectCharacter(characterId) {
@@ -846,13 +1145,13 @@
         const items = data.items || [];
         $('quarantine-count').textContent = items.length;
         if (!items.length) {
-            grid.innerHTML = '<div class="empty">Карантин пуст — модель ни разу не отказывалась из-за стикеров.</div>';
+            grid.innerHTML = '<div class="empty">Карантин пуст - модель ни разу не отказывалась из-за стикеров.</div>';
             return;
         }
         grid.innerHTML = '';
         items.forEach(function (item) {
             // Карточка собирается DOM-методами: codename и описание приходят из базы,
-            // а туда их пишет и модель — в innerHTML им не место.
+            // а туда их пишет и модель - в innerHTML им не место.
             const sid = Number(item.sticker_id);
             const cn = String(item.codename || '');
             const suggested = cn.startsWith('raw_') ? '' : cn;
@@ -976,7 +1275,7 @@
             if (data) App.closeModal('sticker-modal');
         });
 
-        // «Скопировать промпт» — тот же текст, что уходит модели.
+        // «Скопировать промпт» - тот же текст, что уходит модели.
         const copyPromptBtn = $('stickers-copy-prompt');
         if (copyPromptBtn) {
             copyPromptBtn.addEventListener('click', async function () {
@@ -1164,12 +1463,12 @@
     /* ==================== Картинки ==================== */
 
     async function copyPromptToClipboard(text, successMsg) {
-        if (!text) { App.toast('Промпт пуст — включите хотя бы один пункт.', 'warning'); return; }
+        if (!text) { App.toast('Промпт пуст - включите хотя бы один пункт.', 'warning'); return; }
         try {
             await navigator.clipboard.writeText(text);
             App.toast(successMsg || 'Скопировано.', 'success');
         } catch (e) {
-            // Клипборд-API требует https/localhost и user gesture — тут второе есть, а первое обычно да.
+            // Клипборд-API требует https/localhost и user gesture - тут второе есть, а первое обычно да.
             App.toast('Не удалось скопировать: браузер запретил доступ к буферу.', 'error');
         }
     }
@@ -1196,7 +1495,7 @@
             form.querySelectorAll('.image-cb').forEach(function (b) { b.checked = false; });
         });
 
-        // Описания сохраняются точечно при потере фокуса — иначе одна кнопка «Сохранить»
+        // Описания сохраняются точечно при потере фокуса - иначе одна кнопка «Сохранить»
         // потребовала бы посылать десятки полей текстов вместе со списком чекбоксов.
         form.addEventListener('change', function (e) {
             if (!e.target.classList.contains('image-desc')) return;
@@ -1283,7 +1582,7 @@
             var from = fromInput.value;
             var to = toInput.value;
             if (!from || !to) { App.toast('Заполните обе даты.', 'warning'); return; }
-            if (from > to) { App.toast('Начало позже конца — поменяйте местами.', 'warning'); return; }
+            if (from > to) { App.toast('Начало позже конца - поменяйте местами.', 'warning'); return; }
 
             var btn = this;
             btn.disabled = true;
@@ -1293,7 +1592,7 @@
             try {
                 var response = await fetch(url);
                 if (!response.ok) {
-                    // Ошибка от нашего API — тело JSON, тип application/json.
+                    // Ошибка от нашего API - тело JSON, тип application/json.
                     var errBody = null;
                     try { errBody = await response.json(); } catch (e) {}
                     App.toast((errBody && errBody.message) || ('Ошибка ' + response.status), 'error');
@@ -1327,11 +1626,526 @@
         });
     }
 
+    /* ==================== Голосовые звонки ==================== */
+
+    const Calls = (function () {
+        let state = { status: 'idle' };
+        let available = null;    // { available: bool, reason: str }
+        let timerHandle = null;
+        let timerBase = 0;       // ts начала текущего звонка
+        let voicesLoaded = false;
+
+        function fmtDur(seconds) {
+            const s = Math.max(0, Math.floor(seconds || 0));
+            const m = Math.floor(s / 60);
+            return m + ':' + String(s % 60).padStart(2, '0');
+        }
+
+        function paintBanner() {
+            const banner = $('call-banner');
+            if (!banner) return;
+            if (!state || state.status === 'idle' || state.status === 'ended') {
+                banner.hidden = true;
+                stopTimer();
+                return;
+            }
+            banner.hidden = false;
+            const label = $('call-banner-label');
+            const info = $('call-banner-info');
+            if (state.status === 'ringing') {
+                label.textContent = state.direction === 'incoming' ? 'Входящий звонок' : 'Набираю…';
+            } else if (state.status === 'active') {
+                label.textContent = 'На связи';
+            } else {
+                label.textContent = state.status;
+            }
+            const bits = [];
+            if (state.peer_name) bits.push(state.peer_name);
+            if (state.voice) bits.push('голос ' + state.voice);
+            if (state.model) bits.push(state.model);
+            info.textContent = bits.join(' · ');
+            if (state.status === 'active') startTimer();
+            else stopTimer();
+        }
+
+        function paintButton() {
+            const button = $('call-btn');
+            if (!button) return;
+            if (available === null) { button.hidden = true; return; }
+            if (!available.available) {
+                button.hidden = true;
+                return;
+            }
+            button.hidden = false;
+            // Иконка - SVG внутри кнопки; меняем только текст <span>.
+            const label = button.querySelector('span') || button;
+            if (state && state.status === 'active') {
+                button.disabled = true;
+                label.textContent = 'Идёт звонок';
+            } else {
+                button.disabled = false;
+                label.textContent = 'Позвонить';
+            }
+        }
+
+        function startTimer() {
+            if (timerHandle) return;
+            timerBase = Date.now() - (state.duration_s || 0) * 1000;
+            tick();
+            timerHandle = setInterval(tick, 1000);
+        }
+
+        function stopTimer() {
+            if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
+            const timer = $('call-banner-timer');
+            if (timer && (!state || state.status !== 'active')) timer.textContent = '0:00';
+        }
+
+        function tick() {
+            const timer = $('call-banner-timer');
+            if (timer) timer.textContent = fmtDur((Date.now() - timerBase) / 1000);
+        }
+
+        function applyState(data) {
+            const previous = state;
+            state = data || { status: 'idle' };
+            paintBanner();
+            paintButton();
+            if (previous.status === 'active' && (state.status === 'ended' || state.status === 'idle')) {
+                App.toast('Звонок завершён.', 'info');
+                // Telegram создаёт сервисное сообщение о звонке с задержкой -
+                // перечитываем историю несколько раз, иначе первый reload
+                // срабатывает раньше, чем message появляется в чате.
+                scheduleReload();
+                setTimeout(scheduleReload, 1500);
+                setTimeout(scheduleReload, 4000);
+            }
+            if (state.status === 'ringing' && state.direction === 'incoming') {
+                App.toast('Входящий звонок - бот берёт трубку.', 'info');
+            }
+        }
+
+        async function fetchAvailability() {
+            try {
+                available = await App.get(C.urls.callsAvailability);
+            } catch (err) {
+                available = { available: false, reason: '' };
+            }
+            paintButton();
+            const unavailableHint = $('calls-unavailable');
+            if (unavailableHint) {
+                if (available && !available.available) {
+                    unavailableHint.hidden = false;
+                    unavailableHint.textContent = available.reason || 'Звонки недоступны (нет ntgcalls).';
+                } else {
+                    unavailableHint.hidden = true;
+                }
+            }
+        }
+
+        async function fetchState() {
+            try {
+                const data = await App.get(C.urls.callsState);
+                applyState(data);
+            } catch (err) {
+                /* не беспокоим */
+            }
+        }
+
+        async function loadVoices() {
+            if (voicesLoaded) return;
+            voicesLoaded = true;
+            const select = $('voice_name');
+            if (!select) return;
+            try {
+                const data = await App.get(C.urls.callsVoices);
+                const current = select.value || 'Puck';
+                const list = (data && data.voices) || [];
+                if (!list.length) return;
+                select.innerHTML = '';
+                list.forEach(function (voice) {
+                    // В ai_router.voices.prebuilt() у голосов поле id (не name).
+                    const name = (voice && (voice.id || voice.name)) || String(voice);
+                    const descr = (voice && [voice.gender, voice.descriptor].filter(Boolean).join(', ')) || '';
+                    const option = document.createElement('option');
+                    option.value = name;
+                    option.textContent = descr ? name + ' · ' + descr : name;
+                    if (option.value === current) option.selected = true;
+                    select.appendChild(option);
+                });
+            } catch (err) {
+                /* старый option уже стоит, этого хватит */
+            }
+        }
+
+        async function startOutgoing() {
+            if (!C.hasCharacter) { App.toast('Сначала выберите персонажа.', 'warning'); return; }
+            if (!available || !available.available) {
+                App.toast(available && available.reason || 'Звонки недоступны.', 'error');
+                return;
+            }
+            const button = $('call-btn');
+            if (button) button.disabled = true;
+            try {
+                const data = await App.post(C.urls.callsStart, {});
+                if (data && data.call) applyState(data.call);
+            } finally {
+                if (button) button.disabled = false;
+            }
+        }
+
+        async function discard() {
+            if (!confirm('Положить трубку?')) return;
+            await App.post(C.urls.callsDiscard, {});
+            applyState({ status: 'ended' });
+        }
+
+        // Один audio-элемент на весь таб: пока семпл грузится, новая кнопка отменит старую.
+        let previewAbort = null;
+
+        async function previewVoice() {
+            const voice = ($('voice_name') || {}).value || 'Puck';
+            const audio = $('calls-preview-audio');
+            const status = $('calls-preview-status');
+            const button = $('calls-preview-voice');
+            if (!audio) return;
+            if (previewAbort) { previewAbort.abort(); }
+            previewAbort = new AbortController();
+            const url = C.urls.callsVoiceSampleTpl.replace('__VOICE__', encodeURIComponent(voice));
+            audio.pause();
+            if (status) status.textContent = 'Генерирую семпл голоса…';
+            if (button) button.disabled = true;
+            try {
+                // Первый запрос может идти 2–8 с (Live-сессия); следом Flask отдаёт из кэша.
+                const resp = await fetch(url, { signal: previewAbort.signal, cache: 'no-store' });
+                if (!resp.ok) {
+                    const text = await resp.text().catch(function () { return ''; });
+                    throw new Error(text || resp.statusText);
+                }
+                const blob = await resp.blob();
+                audio.src = URL.createObjectURL(blob);
+                audio.hidden = false;
+                await audio.play().catch(function () { /* autoplay ok */ });
+                if (status) status.textContent = 'Голос «' + voice + '»';
+            } catch (err) {
+                if (err.name !== 'AbortError') {
+                    App.toast('Не удалось прослушать голос: ' + (err.message || err), 'error');
+                    if (status) status.textContent = '';
+                }
+            } finally {
+                if (button) button.disabled = false;
+            }
+        }
+
+        // Подпись лимитов: на ключ из каталога, остаток на сегодня - сумма по доступным Gemini-ключам.
+        function ttsModelLabel(m) {
+            const parts = [m.label || m.id];
+            if (m.status && m.status !== 'stable') parts.push(m.status);
+            if (!m.free || !m.rpd) {
+                parts.push('бесплатной квоты нет');
+            } else {
+                parts.push(m.rpm + '/мин, ' + m.rpd + '/день на ключ');
+                if (m.keys) parts.push('сегодня осталось ' + m.remaining_today + ' из ' + m.limit_today + ' (ключей: ' + m.keys + ')');
+            }
+            if (m.note) parts.push(m.note);
+            return parts.join(' · ');
+        }
+
+        async function loadTtsModels() {
+            const select = $('voice_tts_model');
+            if (!select || select.dataset.loaded) return;
+            select.dataset.loaded = '1';
+            try {
+                const data = await App.get(C.urls.voiceModels);
+                const list = (data && data.models) || [];
+                const hint = $('voice-tts-hint');
+                if (hint && data && data.chain && data.chain.length) {
+                    hint.textContent = 'Если у модели кончится квота, озвучка пойдёт дальше по TTS-лестнице ai_router: '
+                        + data.chain.join(' → ') + '. Квоты Google считаются на проект, а не на ключ: ключи одного проекта делят лимит.';
+                }
+                if (!list.length) return;
+                const current = select.value || data.default;
+                select.innerHTML = '';
+                list.forEach(function (m) {
+                    const option = document.createElement('option');
+                    option.value = m.id;
+                    option.textContent = ttsModelLabel(m);
+                    if (m.id === current) option.selected = true;
+                    select.appendChild(option);
+                });
+            } catch (err) { /* fallback-option уже стоит */ }
+        }
+
+        async function loadLiveModels() {
+            const select = $('calls_live_model');
+            if (!select || select.dataset.loaded) return;
+            select.dataset.loaded = '1';
+            try {
+                const data = await App.get(C.urls.callsLiveModels);
+                const list = (data && data.models) || [];
+                if (!list.length) return;
+                const current = select.value || (data.default || 'gemini-3.8-live');
+                select.innerHTML = '';
+                list.forEach(function (m) {
+                    const id = m.id || m.name;
+                    const label = (m.label || id) + (m.status && m.status !== 'stable' ? ' · ' + m.status : '');
+                    const option = document.createElement('option');
+                    option.value = id;
+                    option.textContent = label;
+                    if (id === current) option.selected = true;
+                    select.appendChild(option);
+                });
+            } catch (err) { /* fallback-option уже стоит */ }
+        }
+
+        function init() {
+            fetchAvailability();
+            fetchState();
+            // Защита от потерянного SSE: раз в 15 с проверяем серверный state.
+            // Если звонок где-то повис в UI - здесь он уйдёт в idle.
+            setInterval(fetchState, 15000);
+            const button = $('call-btn');
+            if (button) button.addEventListener('click', startOutgoing);
+            const discardButton = $('call-discard-btn');
+            if (discardButton) discardButton.addEventListener('click', discard);
+            const previewButton = $('calls-preview-voice');
+            if (previewButton) previewButton.addEventListener('click', previewVoice);
+            // Голоса и модели подтягиваем лениво - пользователь редко открывает таб.
+            document.querySelectorAll('.tab[data-tab="tab-voice"]').forEach(function (tab) {
+                tab.addEventListener('click', function () { loadVoices(); loadTtsModels(); loadLiveModels(); });
+            });
+        }
+
+        return { init: init, applyState: applyState, refresh: fetchState };
+    })();
+
+    /* ==================== Отложенная отправка ==================== */
+
+    const Schedule = (function () {
+        const STATUS = {
+            pending: ['Ждёт', ''], sending: ['Пишет', 'warn'], auto: ['Авто-режим', 'ok'],
+            leaving: ['Прощается', 'warn'], done: ['Готово', 'ok'], failed: ['Ошибка', 'err'],
+            cancelled: ['Отменено', ''], missed: ['Пропущено', 'err']
+        };
+        const ACTIVE = ['pending', 'sending', 'auto', 'leaving'];
+        const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+        let tasks = [];
+        let kind = 'send';
+        /* «Сейчас» - точное время нажатия «Запланировать», а не минута в поле. */
+        let leaveNow = false;
+
+        function esc(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ESCAPES[c]; });
+        }
+
+        function when(epoch) {
+            if (!epoch) return '';
+            const d = new Date(epoch * 1000);
+            const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            if (d.toDateString() === new Date().toDateString()) return 'сегодня ' + time;
+            return d.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ' ' + time;
+        }
+
+        /* datetime-local без пояса браузер читает как местное время. */
+        function toEpoch(value) {
+            if (!value) return null;
+            const t = new Date(value).getTime();
+            return isNaN(t) ? null : t / 1000;
+        }
+
+        function isActive(t) { return ACTIVE.indexOf(t.status) >= 0; }
+
+        function sortTasks() {
+            const active = tasks.filter(isActive)
+                .sort(function (a, b) { return (a.run_at || 0) - (b.run_at || 0); });
+            const finished = tasks.filter(function (t) { return !isActive(t); })
+                .sort(function (a, b) { return (b.updated_at || 0) - (a.updated_at || 0); });
+            tasks = active.concat(finished);
+        }
+
+        function render() {
+            const count = tasks.filter(isActive).length;
+            const badge = $('schedule-count');
+            if (badge) { badge.hidden = !count; badge.textContent = String(count); }
+            const list = $('schedule-list');
+            if (!list) return;
+            if (!tasks.length) {
+                list.innerHTML = '<div class="field-hint">Пока нет отложенных отправок.</div>';
+                return;
+            }
+            list.innerHTML = tasks.map(function (t) {
+                const st = STATUS[t.status] || [t.status, ''];
+                const leaveOnly = t.kind === 'leave';
+                const parts = ['<b>' + esc(when(leaveOnly ? t.leave_at : t.run_at)) + '</b>'];
+                const text = leaveOnly ? t.leave_prompt : t.prompt;
+                if (leaveOnly) {
+                    parts.push('только уход');
+                } else if (t.start_auto) {
+                    parts.push(t.leave_enabled ? 'авто-режим до ' + esc(when(t.leave_at)) : 'затем авто-режим');
+                }
+                const id = esc(t.id);
+                const actions = [];
+                if (t.status === 'pending') {
+                    actions.push('<button type="button" class="btn btn-sm" data-act="cancel" data-id="' + id + '">Отменить</button>');
+                } else if (t.status === 'auto') {
+                    actions.push('<button type="button" class="btn btn-sm" data-act="cancel" data-id="' + id +
+                                 '" title="Не прощаться и не выключать авто-режим">Не уходить</button>');
+                }
+                if (t.status !== 'sending' && t.status !== 'leaving') {
+                    actions.push('<button type="button" class="btn btn-sm btn-danger" data-act="delete" data-id="' + id + '">Удалить</button>');
+                }
+                return '<div class="schedule-item">' +
+                    '<div class="schedule-item-main">' +
+                    '<div class="schedule-item-top"><span class="badge ' + st[1] + '">' + esc(st[0]) + '</span> ' +
+                    parts.join(' · ') + '</div>' +
+                    (text ? '<div class="schedule-item-prompt">' + esc(text) + '</div>' : '') +
+                    (t.note ? '<div class="field-hint">' + esc(t.note) + '</div>' : '') +
+                    '</div>' +
+                    '<div class="schedule-item-actions">' + actions.join('') + '</div>' +
+                    '</div>';
+            }).join('');
+        }
+
+        function load() {
+            return App.get(C.urls.scheduled).then(function (data) {
+                if (!data) return;
+                tasks = data.tasks || [];
+                sortTasks();
+                render();
+            });
+        }
+
+        function receive(data) {
+            const task = data && data.task;
+            if (!task || Number(task.chat_id) !== Number(C.id)) return;
+            tasks = tasks.filter(function (t) { return t.id !== task.id; });
+            if (!data.removed) tasks.push(task);
+            sortTasks();
+            render();
+        }
+
+        function syncFields() {
+            const auto = $('schedule-auto').checked;
+            $('schedule-leave-block').hidden = !auto;
+            $('schedule-leave-fields').hidden = !(auto && $('schedule-leave').checked);
+        }
+
+        /* Время ухода по умолчанию - через два часа после отправки. */
+        function suggestLeave() {
+            const runAt = toEpoch($('schedule-at').value);
+            const leaveAt = toEpoch($('schedule-leave-at').value);
+            if (runAt !== null && (leaveAt === null || leaveAt <= runAt)) {
+                $('schedule-leave-at').value = fmtLocal(new Date((runAt + 2 * 3600) * 1000));
+            }
+        }
+
+        function setKind(value) {
+            kind = value === 'leave' ? 'leave' : 'send';
+            document.querySelectorAll('#schedule-kind button').forEach(function (b) {
+                b.classList.toggle('active', b.dataset.kind === kind);
+            });
+            $('schedule-send-fields').hidden = kind !== 'send';
+            $('schedule-leave-only').hidden = kind !== 'leave';
+            $('schedule-create').textContent = kind === 'leave' ? 'Запланировать уход' : 'Запланировать';
+        }
+
+        function open() {
+            const at = toEpoch($('schedule-at').value);
+            if (at === null || at * 1000 < Date.now()) {
+                $('schedule-at').value = fmtLocal(new Date(Date.now() + 30 * 60 * 1000));
+            }
+            const leaveAt = toEpoch($('schedule-leave-only-at').value);
+            if (!leaveNow && (leaveAt === null || leaveAt * 1000 < Date.now())) {
+                $('schedule-leave-only-at').value = fmtLocal(new Date(Date.now() + 60 * 60 * 1000));
+            }
+            suggestLeave();
+            syncFields();
+            App.openModal('schedule-modal');
+            load();
+        }
+
+        function createLeave() {
+            const leaveAt = leaveNow ? Date.now() / 1000 : toEpoch($('schedule-leave-only-at').value);
+            if (leaveAt === null) { App.toast('Укажите время ухода.', 'error'); return; }
+            const button = $('schedule-create');
+            button.disabled = true;
+            App.postJSON(C.urls.scheduled, {
+                kind: 'leave',
+                leave_at: leaveAt,
+                leave_prompt: $('schedule-leave-only-prompt').value
+            }).then(function (data) {
+                button.disabled = false;
+                if (!data) return;
+                leaveNow = false;
+                if (data.task) receive({ task: data.task });
+            });
+        }
+
+        function create() {
+            if (kind === 'leave') { createLeave(); return; }
+            const runAt = toEpoch($('schedule-at').value);
+            if (runAt === null) { App.toast('Укажите время отправки.', 'error'); return; }
+            const auto = $('schedule-auto').checked;
+            const leave = auto && $('schedule-leave').checked;
+            const payload = {
+                run_at: runAt,
+                prompt: $('schedule-prompt').value,
+                start_auto: auto,
+                leave_enabled: leave,
+                leave_at: leave ? toEpoch($('schedule-leave-at').value) : null,
+                leave_prompt: leave ? $('schedule-leave-prompt').value : ''
+            };
+            if (leave && payload.leave_at === null) { App.toast('Укажите время ухода.', 'error'); return; }
+            const button = $('schedule-create');
+            button.disabled = true;
+            App.postJSON(C.urls.scheduled, payload).then(function (data) {
+                button.disabled = false;
+                if (!data) return;
+                $('schedule-prompt').value = '';
+                if (data.task) receive({ task: data.task });
+            });
+        }
+
+        function act(button) {
+            if (button.dataset.act === 'delete' && !confirm('Удалить задачу из списка?')) return;
+            const url = C.urls.scheduled + '/' + encodeURIComponent(button.dataset.id) + '/' + button.dataset.act;
+            button.disabled = true;
+            App.post(url, {}).then(function () { load(); });
+        }
+
+        function init() {
+            if (!$('schedule-btn') || !$('schedule-modal')) return;
+            $('schedule-btn').addEventListener('click', open);
+            $('schedule-create').addEventListener('click', create);
+            $('schedule-auto').addEventListener('change', syncFields);
+            $('schedule-leave').addEventListener('change', function () { suggestLeave(); syncFields(); });
+            $('schedule-at').addEventListener('change', suggestLeave);
+            $('schedule-kind').addEventListener('click', function (event) {
+                const button = event.target.closest('button[data-kind]');
+                if (button) setKind(button.dataset.kind);
+            });
+            $('schedule-leave-now').addEventListener('click', function () {
+                leaveNow = true;
+                $('schedule-leave-only-at').value = fmtLocal(new Date());
+            });
+            $('schedule-leave-only-at').addEventListener('input', function () { leaveNow = false; });
+            $('schedule-list').addEventListener('click', function (event) {
+                const button = event.target.closest('button[data-act]');
+                if (button) act(button);
+            });
+            load();
+        }
+
+        return { init: init, load: load, receive: receive };
+    })();
+
     /* ==================== Запуск ==================== */
 
     document.addEventListener('DOMContentLoaded', function () {
         AutoActivity.init(C);
         setAutoStatus(C.autoStatus);
+        Scattered.applyStatus(C.scattered);
+        Scattered.initModalSync();
         scrollToBottom(false);
         loadMedia();
         initModels();
@@ -1339,7 +2153,9 @@
         initStickers();
         initImages();
         initExport();
+        Schedule.init();
         KeyManager.init();
+        Calls.init();
         connect();
         historyPoll = setInterval(function () { reloadHistory(); }, 5000);
         document.addEventListener('visibilitychange', function () {
@@ -1367,7 +2183,7 @@
             $('send-btn').disabled = !this.value.trim();
         });
         reply.addEventListener('keydown', function (e) {
-            // Ctrl+Enter отправляет — привычно и не мешает переносам строк.
+            // Ctrl+Enter отправляет - привычно и не мешает переносам строк.
             if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); }
         });
 
@@ -1378,10 +2194,21 @@
         $('open-new-character').addEventListener('click', function () { App.openModal('new-character-modal'); });
         const saveCharacterBtn = $('save-character');
         if (saveCharacterBtn) saveCharacterBtn.addEventListener('click', saveCharacter);
+        const openCopyCharacter = $('open-copy-character');
+        if (openCopyCharacter) openCopyCharacter.addEventListener('click', function () { App.openModal('copy-character-modal'); });
+        const copyCharacterBtn = $('copy-character');
+        if (copyCharacterBtn) copyCharacterBtn.addEventListener('click', copyCharacter);
+        const deleteCharacterBtn = $('delete-character');
+        if (deleteCharacterBtn) deleteCharacterBtn.addEventListener('click', deleteCharacter);
         $('create-character').addEventListener('click', createCharacter);
+        const openDraft = $('open-character-draft');
+        if (openDraft) openDraft.addEventListener('click', openCharacterDraft);
+        const draftButton = $('draft-character');
+        if (draftButton) draftButton.addEventListener('click', draftCharacter);
 
         $('open-settings').addEventListener('click', function () { App.openModal('settings-modal'); });
         initFallbackEditor();
+        initMemoryChainEditor();
         initLexiconEditor();
         $('open-stickers').addEventListener('click', function () { App.openModal('sticker-modal'); });
         const openImages = $('open-images');
@@ -1406,9 +2233,8 @@
             this.disabled = true;
             const data = await App.post(C.urls.updateMemory, {});
             this.disabled = false;
-            // Модалка персонажа отрисована при загрузке — подставляем свежую память сами.
-            const memoryBox = $('memory_prompt');
-            if (data && data.memory_prompt && memoryBox) memoryBox.value = data.memory_prompt;
+            // Модалка персонажа отрисована при загрузке - подставляем свежую память сами.
+            if (data && data.memory_prompt) setMemoryText(data.memory_prompt);
         });
 
         // Ползунок «игнорировать всё медиа» гасит переключатели типов.

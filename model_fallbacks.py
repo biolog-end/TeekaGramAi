@@ -3,16 +3,17 @@
 import logging
 import re
 
+import ai_router
+
 import events
-import gemini_utils
 import openai_models
 import providers
 import sticker_guard
 import sticker_store
 from auto_activity import emit
 
-DEFAULT_CHAIN = ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite',
-                 'gpt-5.4', 'gpt-5.4-mini']
+# Общая цепочка по умолчанию из ai_router (одна на все программы; меняется «ai-router chain …»).
+DEFAULT_CHAIN = ai_router.default_chain()
 
 
 def parse_chain(value):
@@ -45,13 +46,9 @@ def generate(settings, selected_model, system_prompt, history, chat_id, progress
             step_settings = dict(settings)
             free_openai = enabled and provider == 'openai' and openai_models.free_tier_group(model)
             if free_openai:
+                # В цепочке бесплатная модель OpenAI не уходит в платные токены: ai_router
+                # откажет до запроса, и цепочка перейдёт дальше.
                 step_settings['allow_paid_overage'] = False
-                error = gemini_utils._check_openai_budget(
-                    model, system_prompt, gemini_utils._history_to_openai_input(history), strict=True)
-                if error:
-                    errors.append(f'{model}: {error}')
-                    emit(progress, 'fallback', f'{model}: {error}. Перехожу дальше.', model=model)
-                    continue
             config = config_fn(step_settings, model, cache_key=f'teeka-{chat_id}')
             if free_openai and isinstance(config, dict):
                 config['strict_free_budget'] = True

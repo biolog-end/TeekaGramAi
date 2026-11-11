@@ -2,7 +2,7 @@
 
 Регистрируются в main.py через app.add_url_rule (не Blueprint).
 
-Соглашение: страницы (index, chat_page) отдают HTML, всё остальное — JSON вида
+Соглашение: страницы (index, chat_page) отдают HTML, всё остальное - JSON вида
 {"status": "success"|"error", "message": "..."}. Раньше почти каждый маршрут делал
 redirect на chat_page, из-за чего браузер перезагружал страницу целиком и заново
 тянул историю из Telegram. Теперь фронтенд сам обновляет нужный кусок.
@@ -12,10 +12,15 @@ from flask import render_template, request, jsonify, Response, stream_with_conte
 import json
 import logging
 import math
+import os
 import threading
+import time
 import uuid
+
+import instance_paths
 from datetime import datetime, timedelta
 
+import ai_router
 import app_state
 import events
 import presets as presets_module
@@ -29,13 +34,16 @@ from settings_manager import (
     save_global_settings,
     DEFAULT_CHAT_SETTINGS
     )
+import bot_menu
 import character_utils
 import settings_manager
 import model_fallbacks
 from character_lexicon import parse_lexicon_rules
 from shared_storage import locked
-from bot_logic import send_generated_reply, auto_mode_worker
-from cluster_chatting import cluster_mode_worker
+from bot_logic import send_generated_reply
+import auto_control
+import scattered_chatting
+import scheduled_sends
 
 from telegram_utils import (
     get_chats,
@@ -54,6 +62,10 @@ from telegram_utils import (
 import sticker_store
 import sticker_ai
 import image_store
+import calls
+import character_from_chat
+import voice_messages
+import voice_workshop
 from sticker_guard import generate_with_sticker_guard
 from gemini_utils import (
     build_generation_config,
@@ -61,7 +73,7 @@ from gemini_utils import (
     BASE_GEMENI_MODEL,
 )
 import gemini_models
-import gemini_quota
+import gemini_budget
 import openai_models
 import providers
 import key_pool
@@ -113,12 +125,15 @@ def _current_auto_mode_status(chat_id):
             return worker_info["status"]
         if chat_id in app_state.auto_mode_workers:
             del app_state.auto_mode_workers[chat_id]
-        return "inactive"
+    return scattered_chatting.chat_status(chat_id) or "inactive"
 
 
 def _acknowledge_history(chat_id, settings):
     # В открытой вкладке история обновляется каждые 5 с. Это тоже не должно
-    # отмечать группу прочитанной, пока кластер наблюдает за ней пассивно.
+    # отмечать чат прочитанным, пока кластер наблюдает за группой пассивно или
+    # личка ждёт своей очереди в разрозненном режиме.
+    if scattered_chatting.chat_status(chat_id):
+        return False
     return not (settings.get('cluster_chatting_enabled') and
                 _current_auto_mode_status(chat_id) == 'active')
 
@@ -149,7 +164,7 @@ def _model_options(include_live=True):
 # ---------------------------------------------------------------------------
 
 def index():
-    """Главная страница — выбор чата."""
+    """Главная страница - выбор чата."""
     logging.info("Запрос GET /")
     # Все диалоги: у больших аккаунтов это несколько запросов к Telegram, отсюда таймаут.
     chats_data, error = run_in_telegram_loop(get_chats(limit=None), timeout=120)
@@ -174,7 +189,7 @@ def chat_page(chat_id):
     if cluster_root is not None:
         with app_state.auto_mode_lock:
             root_worker = app_state.auto_mode_workers.get(cluster_root, {})
-            if root_worker.get('cluster') and root_worker.get('status') in ('active', 'stopping'):
+            if root_worker.get('status') in ('active', 'stopping'):
                 auto_control_chat_id = cluster_root
 
     settings_to_use = get_chat_settings(chat_id)
@@ -223,7 +238,11 @@ def chat_page(chat_id):
         sticker_reference_examples=sticker_reference_examples,
         images_list=images_data,
         default_model_name=BASE_GEMENI_MODEL,
-        model_options=_model_options(),
+        # Live-часть каталога подтянет JS через /api/models уже после рендера:
+        # иначе `client.models.list()` блочит ответ, пока Google пагинирует сотни
+        # моделей (несколько секунд на холодном кэше). Для dropdown'а «модель памяти»
+        # в character modal хватает статического каталога.
+        model_options=_model_options(include_live=False),
         presets=presets_module.list_presets(),
         key_status=key_pool.get_status(),
         current_limit=current_limit,
@@ -231,7 +250,13 @@ def chat_page(chat_id):
         chat_settings=settings_to_use,
         all_characters=character_utils.load_characters(),
         active_character_id=active_character_id,
-        active_character_data=active_character_data
+        active_character_data=active_character_data,
+        scattered=scattered_chatting.status(),
+        default_leave_prompt=scheduled_sends.DEFAULT_LEAVE_PROMPT,
+        voice_enhance_auto=(voice_messages.enhance_chain() or [''])[0],
+        voice_consent_phrase=voice_workshop.CONSENT_PHRASE,
+        default_fallback_chain=ai_router.default_chain(),
+        default_memory_chain=providers.memory_chain(),
     )
 
 
@@ -257,7 +282,7 @@ def events_stream(chat_id):
 def history_fragment(chat_id):
     """Свежая история чата, отрендеренная в HTML.
 
-    Фронтенд подставляет её на место списка сообщений — так разметка сообщений
+    Фронтенд подставляет её на место списка сообщений - так разметка сообщений
     остаётся в одном месте (шаблон), а не дублируется в JavaScript.
     """
     settings_to_use = get_chat_settings(chat_id)
@@ -278,7 +303,7 @@ def history_fragment(chat_id):
 
 
 def auto_mode_status(chat_id):
-    """Текущее состояние авто-режима — на случай, если событие потерялось."""
+    """Текущее состояние авто-режима - на случай, если событие потерялось."""
     return ok(auto_mode_status=_current_auto_mode_status(chat_id))
 
 
@@ -298,6 +323,14 @@ def generate_reply(chat_id):
 
     chat_info_data, _ = run_in_telegram_loop(get_chat_info(chat_id))
 
+    limit = settings_for_generation.get(
+        'num_messages_to_fetch', DEFAULT_CHAT_SETTINGS['num_messages_to_fetch'])
+    history_data, history_error = run_in_telegram_loop(
+        get_formatted_history(chat_id, limit=limit, settings=settings_for_generation))
+
+    if history_error:
+        return fail(f'Ошибка получения истории: {history_error}', 500)
+
     final_system_prompt = character_utils.get_full_prompt_for_character(
         character_id,
         chat_name=chat_info_data.get('name') if chat_info_data else str(chat_id),
@@ -306,16 +339,16 @@ def generate_reply(chat_id):
         stickers_as_images=bool(settings_for_generation.get('stickers_as_images')),
         reply_include_quote=bool(settings_for_generation.get('reply_include_quote')),
         reply_include_name=bool(settings_for_generation.get('reply_include_name')),
+        inline_buttons=any(message.get('has_buttons') for message in history_data or []),
+        bot_keyboard=bot_menu.buttons_text(chat_id),
+        bot_commands=bot_menu.commands_text(chat_id),
     )
-
-    limit = settings_for_generation.get(
-        'num_messages_to_fetch', DEFAULT_CHAT_SETTINGS['num_messages_to_fetch'])
-    history_data, history_error = run_in_telegram_loop(
-        get_formatted_history(chat_id, limit=limit, settings=settings_for_generation))
-
-    if history_error or not history_data:
-        error = history_error or "История чата пуста."
-        return fail(f'Ошибка получения истории: {error}', 500)
+    if not history_data:
+        # Пустой чат: пусть модель сама откроет разговор системным сообщением.
+        history_data = [{
+            'role': 'user',
+            'parts': [{'text': '[Вы ещё не общались с этим человеком. Напиши первое сообщение.]'}],
+        }]
 
     # Явно выбранная в форме модель важнее сохранённой в настройках: пользователь
     # только что ткнул в неё пальцем, значит хочет именно её.
@@ -381,76 +414,96 @@ def auto_activity_route(chat_id):
 
 def start_auto_mode(chat_id):
     logging.info(f"Запрос POST /start_auto_mode/{chat_id}")
-    settings = get_chat_settings(chat_id)
-    cluster_enabled = bool(settings.get('cluster_chatting_enabled'))
-    if cluster_enabled and chat_id >= 0:
-        return fail('Кластерный чатинг можно включить только в группе.')
-    if cluster_enabled and not settings.get('active_character_id'):
-        return fail('Сначала выберите персонажа для основной группы.')
-
-    with app_state.auto_mode_lock:
-        existing = app_state.auto_mode_workers.get(chat_id)
-        if existing and existing["thread"] and existing["thread"].is_alive():
-            return fail("Авто-режим уже активен или останавливается.")
-        if cluster_enabled:
-            other = [key for key, info in app_state.auto_mode_workers.items()
-                     if key != chat_id and info.get('thread') and info['thread'].is_alive()]
-            if other:
-                return fail('Кластерный режим управляет аккаунтом целиком. Остановите другие авто-режимы.')
-        elif any(info.get('cluster') and info.get('thread') and info['thread'].is_alive()
-                 for info in app_state.auto_mode_workers.values()):
-            return fail('Кластерный режим уже управляет аккаунтом. Сначала остановите его.')
-
-        logging.info(f"Запуск потока авто-режима для чата {chat_id}...")
-        stop_event = threading.Event()
-        thread = threading.Thread(
-            target=cluster_mode_worker if cluster_enabled else auto_mode_worker,
-            args=(chat_id, stop_event),
-            name=f"AutoMode-{chat_id}",
-            daemon=True
-        )
-
-        app_state.auto_mode_workers[chat_id] = {
-            "thread": thread,
-            "stop_event": stop_event,
-            "status": "active",
-            "cluster": cluster_enabled,
-            "memory_window_anchor": None
-        }
-        import auto_activity
-        auto_activity.reset(chat_id)
-        auto_activity.record(chat_id, 'started',
-                             'Кластерный режим включён. Слежу за группой и личками участников.'
-                             if cluster_enabled else 'Авто-режим включён. Ожидаю сообщения собеседника.')
-        thread.start()
-
-    events.publish('auto_mode', {'status': 'active'}, chat_id=chat_id)
-    return ok("Авто-режим запущен.", auto_mode_status="active")
+    error, payload = auto_control.start(chat_id)
+    if error:
+        return fail(error)
+    return ok(**payload)
 
 
 def stop_auto_mode(chat_id):
     logging.info(f"Запрос POST /stop_auto_mode/{chat_id}")
+    return ok(**auto_control.stop(chat_id))
 
-    with app_state.auto_mode_lock:
-        worker_info = app_state.auto_mode_workers.get(chat_id)
 
-        if worker_info and worker_info["thread"] and worker_info["thread"].is_alive() \
-                and worker_info["status"] == "active":
-            logging.info(f"Отправка сигнала остановки потоку авто-режима для чата {chat_id}...")
-            worker_info["stop_event"].set()
-            from auto_chat_cycle import notify_chat
-            notify_chat(chat_id)
-            worker_info["status"] = "stopping"
-            status, message = "stopping", "Авто-режим останавливается..."
-        elif worker_info and worker_info["status"] == "stopping":
-            status, message = "stopping", "Авто-режим уже останавливается."
-        else:
-            if chat_id in app_state.auto_mode_workers:
-                del app_state.auto_mode_workers[chat_id]
-            status, message = "inactive", "Авто-режим не был активен."
+# ---------------------------------------------------------------------------
+# Отложенные отправки
+# ---------------------------------------------------------------------------
 
-    events.publish('auto_mode', {'status': status}, chat_id=chat_id)
-    return ok(message, auto_mode_status=status)
+def scheduled_list_route(chat_id):
+    return ok(tasks=scheduled_sends.list_tasks(chat_id), server_now=time.time())
+
+
+def scheduled_create_route(chat_id):
+    payload = request.get_json(silent=True) or request.form.to_dict()
+    error, task = scheduled_sends.create(chat_id, payload)
+    if error:
+        return fail(error)
+    return ok('Отложенная отправка запланирована.', task=task)
+
+
+def scheduled_cancel_route(chat_id, task_id):
+    error, task = scheduled_sends.cancel(chat_id, task_id)
+    if error:
+        return fail(error)
+    return ok('Отменено.', task=task)
+
+
+def scheduled_delete_route(chat_id, task_id):
+    error, _task = scheduled_sends.delete(chat_id, task_id)
+    if error:
+        return fail(error)
+    return ok('Удалено.', task_id=task_id)
+
+
+# ---------------------------------------------------------------------------
+# Разрозненный режим
+# ---------------------------------------------------------------------------
+
+def scattered_status_route():
+    return ok(**scattered_chatting.status())
+
+
+def _save_scattered_form():
+    form = request.form
+    character_id = form.get('character_id') or ''
+    # На странице чата галочку сохраняем без указания персонажа: берём его из чата.
+    if not character_id and 'chat_id' in (request.view_args or {}):
+        chat_settings = get_chat_settings(request.view_args['chat_id'])
+        character_id = chat_settings.get('active_character_id') or ''
+    enabled = form.get('enabled')
+    enabled_value = None if enabled is None else enabled in ('true', 'on', '1')
+    return scattered_chatting.save_config(
+        character_id, form.get('max_threads'),
+        form.get('default_context'), form.get('blacklist'),
+        enabled=enabled_value)
+
+
+def scattered_save_route(chat_id=None):
+    _, error = _save_scattered_form()
+    if error:
+        return fail(error)
+    scattered_chatting.publish_status()
+    return ok("Настройки разрозненного режима сохранены.", **scattered_chatting.status())
+
+
+def scattered_active_history_route():
+    """Компактная история активных чатов сессии - для мини-панелей."""
+    settings_by_id = {}
+    chats = []
+    for row in scattered_chatting.status().get('active', []):
+        chat_id = int(row['id'])
+        chat_settings = settings_by_id.setdefault(chat_id, get_chat_settings(chat_id))
+        limit = min(30, int(chat_settings.get('num_messages_to_fetch', 30)))
+        history, error = run_in_telegram_loop(get_formatted_history(
+            chat_id, limit=limit, settings=chat_settings, download_media=False,
+            acknowledge=False))
+        chats.append({
+            'id': chat_id, 'name': row['name'],
+            'html': render_template('_messages.html',
+                                    history=history or [], chat_id=chat_id),
+            'error': error,
+        })
+    return ok(chats=chats)
 
 
 # ---------------------------------------------------------------------------
@@ -496,15 +549,15 @@ def get_sticker_preview_route(sticker_id):
 
 
 def list_quarantine_route():
-    """Карантинные стикеры без решения пользователя — для модалки ревью."""
+    """Карантинные стикеры без решения пользователя - для модалки ревью."""
     return ok(items=sticker_store.list_quarantined())
 
 
 def quarantine_decision_route():
     """{sticker_id, action: release|describe|ignore, codename?, description?}
 
-    release — снова показывать модели картинкой; describe — дать имя/описание,
-    остаётся текстом; ignore — остаётся текстом, из списка ревью уходит.
+    release - снова показывать модели картинкой; describe - дать имя/описание,
+    остаётся текстом; ignore - остаётся текстом, из списка ревью уходит.
     """
     payload = request.get_json(silent=True) or {}
     sticker_id = payload.get('sticker_id')
@@ -582,13 +635,13 @@ def describe_from_chat_route(chat_id):
     message = (f"Найдено новых: {result['found']}; модели отправлено: {result.get('media_sent', 0)}; "
                f"эталонов: {result.get('reference_examples', 0)}; "
                f"успешных API-запросов: {result.get('requests', 0)}; описано: {result['described']} "
-               f"(модель {result.get('model', '—')}).")
+               f"(модель {result.get('model', '-')}).")
     if result['found'] and not result.get('attempts'):
         message += " Запрос к модели не выполнялся: Telegram не отдал ни одного пригодного превью или файла."
     elif result.get('errors'):
         message += " Ошибка модели: " + result['errors'][0]
     if result.get('quarantined'):
-        message += f" Модель отказалась описывать {result['quarantined']} — они в карантине."
+        message += f" Модель отказалась описывать {result['quarantined']} - они в карантине."
     return ok(message, **result)
 
 
@@ -626,7 +679,7 @@ def update_sticker_status(chat_id):
 
 
 def sticker_prompt_route(chat_id):
-    """Текущий текст промпта стикеров активного персонажа — для кнопки «Скопировать»."""
+    """Текущий текст промпта стикеров активного персонажа - для кнопки «Скопировать»."""
     character_id = get_chat_settings(chat_id).get('active_character_id')
     if not character_id:
         return ok(text="")
@@ -645,7 +698,7 @@ def list_images_route():
 
 
 def get_image_route(codename):
-    """Отдаёт файл картинки — <img src="/image/<codename>"> в модалке и чате."""
+    """Отдаёт файл картинки - <img src="/image/<codename>"> в модалке и чате."""
     path = image_store.find_file(codename)
     if not path:
         return fail("Нет такой картинки.", 404)
@@ -673,7 +726,7 @@ def update_image_status_route(chat_id):
 
 
 def describe_image_route():
-    """{codename, description} — правка описания из UI."""
+    """{codename, description} - правка описания из UI."""
     payload = request.get_json(silent=True) or {}
     if not image_store.set_description(payload.get('codename', ''), payload.get('description', '')):
         return fail("Не удалось сохранить описание.", 500)
@@ -681,7 +734,7 @@ def describe_image_route():
 
 
 def image_prompt_route(chat_id):
-    """Текст промпта картинок — для кнопки «Скопировать промпт» на вкладке."""
+    """Текст промпта картинок - для кнопки «Скопировать промпт» на вкладке."""
     character_id = get_chat_settings(chat_id).get('active_character_id')
     if not character_id:
         return ok(text="")
@@ -736,6 +789,18 @@ def _read_advanced_settings_form():
     lexicon = parse_lexicon_rules(lexicon)
     previous_temperature = previous_settings.get('temperature')
     temperature = parse_temperature(form.get('temperature', previous_temperature))
+    enhance_prompt = (form.get('voice_enhance_prompt') or '').strip()
+    # Форма группы несёт только промпты веток из группы, форма лички - из лички;
+    # отсутствующее поле сохраняет прежнее значение, а не стирает его.
+    branch_prompts = {key: form.get(key, previous_settings.get(key, ''))
+                      for key in ('cluster_dm_prompt', 'cluster_group_prompt',
+                                  'cluster_group_after_prompt', 'cluster_context_prompt',
+                                  'dm_branch_prompt', 'dm_branch_return_prompt',
+                                  'dm_branch_after_prompt', 'dm_branch_context_prompt')}
+    return_after = form.get('dm_branch_return_after_messages')
+    return_after = (max(0, int(return_after)) if return_after not in (None, '') else
+                    previous_settings.get('dm_branch_return_after_messages',
+                                          DEFAULT_CHAT_SETTINGS['dm_branch_return_after_messages']))
 
     if 'cluster_dm_overrides_present' not in form:
         dm_overrides = dict(previous_settings.get('cluster_dm_settings_overrides') or {})
@@ -800,12 +865,15 @@ def _read_advanced_settings_form():
         'auto_mode_initial_wait': float(form.get('auto_mode_initial_wait')),
         'auto_mode_no_reply_timeout': float(form.get('auto_mode_no_reply_timeout')),
         'auto_mode_no_reply_suffix': form.get('auto_mode_no_reply_suffix', ''),
+        'neuro_timer_enabled': flag('neuro_timer_enabled'),
+        'neuro_timer_offline_limit_s': max(0.0, float(form.get(
+            'neuro_timer_offline_limit_s',
+            DEFAULT_CHAT_SETTINGS['neuro_timer_offline_limit_s']))),
         'cluster_chatting_enabled': flag('cluster_chatting_enabled'),
         'cluster_no_commitment': flag('cluster_no_commitment'),
         'cluster_dm_idle_minutes': max(0.1, float(form.get('cluster_dm_idle_minutes', 4))),
-        'cluster_dm_prompt': form.get('cluster_dm_prompt') or DEFAULT_CHAT_SETTINGS['cluster_dm_prompt'],
-        'cluster_group_prompt': form.get('cluster_group_prompt') or DEFAULT_CHAT_SETTINGS['cluster_group_prompt'],
-        'cluster_context_prompt': form.get('cluster_context_prompt') or DEFAULT_CHAT_SETTINGS['cluster_context_prompt'],
+        **branch_prompts,
+        'dm_branch_return_after_messages': return_after,
         'cluster_dm_settings_overrides': dm_overrides,
         'auto_fallback_enabled': flag('auto_fallback_enabled'),
         'auto_fallback_models': chain,
@@ -833,6 +901,33 @@ def _read_advanced_settings_form():
         'word_loss_chance': float(form.get('word_loss_chance', 0.0)),
         'max_lost_words': int(form.get('max_lost_words', 1)),
         'lexicon_rules': lexicon,
+        'calls_enabled': flag('calls_enabled'),
+        'calls_accept_from_all': flag('calls_accept_from_all'),
+        'voice_name': (form.get('voice_name') or previous_settings.get('voice_name') or 'Puck').strip(),
+        'voice_message_voice': (form.get('voice_message_voice') or '').strip(),
+        'voice_tts_model': (form.get('voice_tts_model') or previous_settings.get('voice_tts_model')
+                            or voice_messages.DEFAULT_TTS_MODEL).strip(),
+        'voice_enhance_enabled': flag('voice_enhance_enabled'),
+        'voice_enhance_model': (form.get('voice_enhance_model') or '').strip(),
+        'voice_enhance_prompt': enhance_prompt,
+        'voice_enhance_context_messages': max(0, min(200, int(form.get('voice_enhance_context_messages') or 0))),
+        'voice_record_attempt_s_min': max(0.5, float(form.get('voice_record_attempt_s_min', 2.0))),
+        'voice_record_attempt_s_max': max(0.5, float(form.get('voice_record_attempt_s_max', 6.0))),
+        'voice_record_break_chance': max(0.0, min(1.0, float(form.get('voice_record_break_chance', 0.3)))),
+        'voice_record_break_s_min': max(0.0, float(form.get('voice_record_break_s_min', 1.0))),
+        'voice_record_break_s_max': max(0.0, float(form.get('voice_record_break_s_max', 4.0))),
+        'calls_live_model': (form.get('calls_live_model') or 'gemini-3.8-live').strip(),
+        'calls_phone_prompt': form.get('calls_phone_prompt', ''),
+        'calls_save_recording': flag('calls_save_recording'),
+        'calls_memory_log': flag('calls_memory_log'),
+        'calls_memory_transcript': flag('calls_memory_transcript'),
+        'calls_max_duration_s': max(10, int(form.get('calls_max_duration_s', 300))),
+        'calls_silence_timeout_s': max(0, int(form.get('calls_silence_timeout_s', 30))),
+        # 0 - наследовать от num_messages_to_fetch; это не отключение, таких звонков нет.
+        'calls_history_recent_messages': max(0, min(200, int(form.get('calls_history_recent_messages') or 0))),
+        'calls_reply_pause_ms': max(100, min(3000, int(form.get('calls_reply_pause_ms', 500)))),
+        'calls_barge_in_ms': max(0, min(3000, int(form.get('calls_barge_in_ms', 400)))),
+        'calls_speech_rms': max(50, min(5000, int(form.get('calls_speech_rms', 300)))),
     }
 
 
@@ -949,7 +1044,7 @@ def list_presets_route():
 
 @locked(lambda: settings_manager.CHAT_SETTINGS_FILE)
 def set_chat_model_route(chat_id):
-    """Сохраняет модель для этого чата — в настройки активного персонажа в чате.
+    """Сохраняет модель для этого чата - в настройки активного персонажа в чате.
 
     Единственная точка выбора модели: её используют и ручная генерация, и авто-режим.
     """
@@ -1013,7 +1108,7 @@ def gemini_usage_route():
         return fail(status['gemini_quota_error'], 500)
     return ok(keys=[k for k in status['keys'] if k['provider'] == 'gemini'],
               blocked_models=status['blocked_models'],
-              source='gemini_budget', profile_date=gemini_quota.PROFILE_DATE)
+              source='gemini_budget', profile_date=gemini_budget.PROFILE_DATE)
 
 
 def correct_gemini_usage_route():
@@ -1032,7 +1127,7 @@ def correct_gemini_usage_route():
 
 
 def openai_usage_route():
-    """Реальное потребление организации OpenAI за сегодня (UTC) — нужен Admin-ключ."""
+    """Реальное потребление организации OpenAI за сегодня (UTC) - нужен Admin-ключ."""
     summary, error = key_pool.fetch_openai_org_usage()
     if error:
         return fail(error, 502 if 'OpenAI' in error else 400)
@@ -1053,7 +1148,7 @@ def save_keys_route():
     Ждёт JSON: {"keys": [{"id": "...", "label": "...", "key": "...", "enabled": true,
                           "provider": "gemini"|"openai"}]}
     Ключ со значением-маской (в нём есть '…') считается неизменённым и берётся
-    из уже сохранённых — чтобы не гонять секреты в браузер и обратно.
+    из уже сохранённых - чтобы не гонять секреты в браузер и обратно.
     """
     payload = request.get_json(silent=True) or {}
     incoming = payload.get('keys')
@@ -1070,7 +1165,7 @@ def save_keys_route():
         key_id = str(item.get('id') or '').strip()
 
         if '…' in raw_key or not raw_key:
-            # Пользователь не менял этот ключ — берём сохранённое значение.
+            # Пользователь не менял этот ключ - берём сохранённое значение.
             previous = existing.get(key_id)
             if not previous:
                 continue
@@ -1084,7 +1179,7 @@ def save_keys_route():
             'provider': item.get('provider') or (existing.get(key_id) or {}).get('provider') or 'gemini',
         })
 
-    # Admin-ключ: отсутствует в payload — не трогаем; маска — не трогаем; '' — убираем.
+    # Admin-ключ: отсутствует в payload - не трогаем; маска - не трогаем; '' - убираем.
     admin_key = payload.get('openai_admin_key')
     if admin_key is not None:
         admin_key = str(admin_key).strip()
@@ -1134,6 +1229,92 @@ def create_character():
     return ok(f"Персонаж «{character_name}» создан.", character_id=new_id)
 
 
+def character_draft_defaults_route(chat_id):
+    """Дефолты для модалки «Создать персонажа из чата»."""
+    defaults = character_from_chat.draft_defaults(chat_id)
+    defaults['models'] = _model_options(include_live=False)
+    return jsonify({'status': 'success', **defaults})
+
+
+def character_draft_route(chat_id):
+    """Генерирует черновик персонажа из истории чата. Долгая операция."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        character_id, warnings = character_from_chat.draft_character(chat_id, payload)
+    except RuntimeError as exc:
+        return fail(str(exc))
+    except Exception as exc:
+        logging.exception("Черновик персонажа упал")
+        return fail(f"Не удалось создать черновик: {exc}", 500)
+    return ok("Черновик персонажа создан - проверьте и доработайте.",
+              character_id=character_id, warnings=warnings)
+
+
+def copy_character_route(character_id):
+    source = character_utils.get_character(character_id)
+    if not source:
+        return fail("Персонаж не найден.", 404)
+    name = request.form.get('name', '').strip() or f"{source.get('name', 'Персонаж')} (копия)"
+    new_id = character_utils.copy_character(character_id, name)
+    if not new_id:
+        return fail("Не удалось скопировать персонажа.", 500)
+    settings_manager.copy_character_specifics(character_id, new_id)
+    return ok(f"Создана копия «{name}».", character_id=new_id)
+
+
+def _character_busy_reason(character_id):
+    """Почему персонажа нельзя удалить прямо сейчас (в этом инстансе), или None."""
+    with app_state.auto_mode_lock:
+        running = [chat_id for chat_id, info in app_state.auto_mode_workers.items()
+                   if info.get('thread') and info['thread'].is_alive()]
+    for chat_id in running:
+        if get_chat_settings(chat_id).get('active_character_id') == character_id:
+            return f"в чате {chat_id} с ним работает авто-режим"
+    if scattered_chatting.is_running() and scattered_chatting.load_config().get('character_id') == character_id:
+        return "с ним работает разрозненный режим"
+    return None
+
+
+def delete_character_route(character_id):
+    character = character_utils.get_character(character_id)
+    if not character:
+        return fail("Персонаж не найден.", 404)
+    busy = _character_busy_reason(character_id)
+    if busy:
+        return fail(f"Нельзя удалить: {busy}. Сначала выключите его.")
+    if not character_utils.delete_character(character_id):
+        return fail("Не удалось удалить персонажа.", 500)
+    settings_manager.forget_character(character_id)
+    return ok(f"Персонаж «{character.get('name', 'без имени')}» удалён.")
+
+
+def _is_memory_model(model):
+    return openai_models.is_text_model(model) or (
+        model.startswith('gemini-') and gemini_models.is_text_model(model) and not gemini_models.is_retired(model))
+
+
+def merge_memory(current, submitted, base):
+    """Память из формы персонажа без потери записей, которые бот добавил, пока форма была открыта.
+
+    base - память, которую форма показала при открытии. Если пользователь её не менял, остаётся
+    текущая память из файла. Если менял - берётся его текст, а к нему дописываются строки,
+    появившиеся в файле после открытия формы (их нет ни в base, ни в форме).
+    Без base (старая страница) форма, как раньше, заменяет память целиком.
+    """
+    if base is None:
+        return submitted
+    current = (current or '').replace('\r\n', '\n')
+    submitted = (submitted or '').replace('\r\n', '\n')
+    base = base.replace('\r\n', '\n')
+    if submitted == base:
+        return current
+    known = set(base.split('\n')) | set(submitted.split('\n'))
+    added = [line for line in current.split('\n') if line.strip() and line not in known]
+    if not added:
+        return submitted
+    return submitted.rstrip('\n') + '\n' + '\n'.join(added)
+
+
 @locked(lambda: [settings_manager.CHAT_SETTINGS_FILE, character_utils.CHARACTERS_FILE])
 def save_character(character_id, chat_id):
     """Сохраняет данные персонажа и контекст, специфичный для этого чата."""
@@ -1143,21 +1324,35 @@ def save_character(character_id, chat_id):
     if character_id not in characters:
         return fail("Персонаж для сохранения не найден.")
 
-    memory_model = (request.form.get('memory_model_name') or '').strip()
-    if memory_model and not (
-        openai_models.is_text_model(memory_model) or
-        (memory_model.startswith('gemini-') and gemini_models.is_text_model(memory_model)
-         and not gemini_models.is_retired(memory_model))
-    ):
-        return fail("Выберите текстовую модель для памяти из списка.")
-    characters[character_id]['memory_model_name'] = memory_model
+    if 'memory_model_chain' in request.form:
+        try:
+            memory_chain = model_fallbacks.parse_chain(request.form.get('memory_model_chain') or '')
+        except ValueError as exc:
+            return fail(str(exc))
+    elif 'memory_model_name' in request.form:  # старая форма с одним выпадающим списком
+        memory_model = (request.form.get('memory_model_name') or '').strip()
+        memory_chain = [memory_model] if memory_model else []
+    else:
+        memory_chain = None
+    if memory_chain is not None:
+        memory_chain = list(dict.fromkeys(memory_chain))
+        for memory_model in memory_chain:
+            if not _is_memory_model(memory_model):
+                return fail(f"«{memory_model}» не подходит для памяти: выберите текстовую модель из списка.")
+        characters[character_id]['memory_model_chain'] = memory_chain
+        characters[character_id]['memory_model_name'] = memory_chain[0] if memory_chain else ''
 
     for field in ('character_name', 'personality_prompt', 'memory_prompt',
-                  'system_commands_prompt', 'memory_update_prompt'):
+                  'system_commands_prompt', 'memory_update_prompt', 'buttons_prompt',
+                  'dm_commands_prompt', 'keyboard_prompt', 'bot_commands_prompt'):
         if field not in request.form:
             continue
         key = 'name' if field == 'character_name' else field
-        characters[character_id][key] = request.form.get(field)
+        value = request.form.get(field)
+        if field == 'memory_prompt':
+            value = merge_memory(characters[character_id].get('memory_prompt', ''), value,
+                                 request.form.get('memory_prompt_base'))
+        characters[character_id][key] = value
 
     save_character_success = character_utils.save_characters(characters)
 
@@ -1173,14 +1368,15 @@ def save_character(character_id, chat_id):
     if not save_character_success:
         return fail("Контекст чата сохранён, но данные персонажа сохранить не удалось.", 500)
 
-    return ok(f"Персонаж «{characters[character_id].get('name')}» сохранён.")
+    return ok(f"Персонаж «{characters[character_id].get('name')}» сохранён.",
+              memory_prompt=characters[character_id].get('memory_prompt', ''))
 
 
 def export_chat_route(chat_id):
     """Скачивает историю чата за диапазон дат в виде JSON-файла.
 
     Query-параметры:
-        from, to — локальное время в формате datetime-local: 'YYYY-MM-DDTHH:MM'.
+        from, to - локальное время в формате datetime-local: 'YYYY-MM-DDTHH:MM'.
     """
     logging.info(f"Запрос GET /export/{chat_id} from={request.args.get('from')} to={request.args.get('to')}")
 
@@ -1201,9 +1397,9 @@ def export_chat_route(chat_id):
     if dt_from > dt_to:
         return fail("Начало диапазона позже его конца.")
     if dt_to - dt_from > timedelta(days=366):
-        return fail("Диапазон больше года — сузьте его, иначе выгрузка будет слишком долгой.")
+        return fail("Диапазон больше года - сузьте его, иначе выгрузка будет слишком долгой.")
 
-    # Экспорт может занимать минуты для длинных периодов — расширяем таймаут.
+    # Экспорт может занимать минуты для длинных периодов - расширяем таймаут.
     payload, error = run_in_telegram_loop(
         export_chat_range(chat_id, dt_from, dt_to), timeout=600)
     if error:
@@ -1213,7 +1409,7 @@ def export_chat_route(chat_id):
 
     stamp_from = dt_from.strftime('%Y%m%d_%H%M')
     stamp_to = dt_to.strftime('%Y%m%d_%H%M')
-    # Не даём пользовательскому имени чата попасть в имя файла — только id.
+    # Не даём пользовательскому имени чата попасть в имя файла - только id.
     filename = f'chat_{chat_id}_{stamp_from}-{stamp_to}.json'
 
     response = Response(body, mimetype='application/json; charset=utf-8')
@@ -1260,3 +1456,212 @@ def update_memory_route(chat_id):
         return fail(f"Ошибка обновления памяти: {error}", 500)
 
     return ok("Память персонажа обновлена.", memory_prompt=memory)
+
+
+# ---------------------------------------------------------------------------
+# Голосовые звонки
+# ---------------------------------------------------------------------------
+
+def calls_availability_route():
+    """Можно ли вообще поднимать звонок в этом инстансе."""
+    return jsonify({
+        'available': calls.is_available(),
+        'reason': calls.unavailable_reason(),
+    })
+
+
+def calls_voices_route():
+    """Список доступных голосов Gemini Live (30 prebuilt)."""
+    try:
+        import ai_router
+        voices = ai_router.voices.prebuilt()
+    except Exception as exc:
+        return jsonify({'voices': [], 'error': str(exc)})
+    return jsonify({'voices': voices})
+
+
+def voice_models_route():
+    """TTS-модели для голосовых: лимиты на ключ, остаток на сегодня и TTS-лестница."""
+    import ai_router
+    try:
+        models = voice_messages.tts_models_for_ui()
+        chain = ai_router.default_tts_chain()
+    except Exception as exc:
+        return jsonify({'models': [], 'error': str(exc)})
+    return jsonify({'models': models, 'chain': chain, 'default': voice_messages.DEFAULT_TTS_MODEL})
+
+
+# ---------------------------------------------------------------------------
+# Мастерская голосов (только голосовые сообщения: Live знает лишь базовые голоса)
+# ---------------------------------------------------------------------------
+
+def _workshop_fail(exc):
+    logging.warning('[voice] Мастерская голосов: %s', exc)
+    return fail(getattr(exc, 'message', None) or str(exc))
+
+
+def voices_custom_route():
+    """Свои голоса; ?current=<id> добавляет подпись выбранного голоса голосовых."""
+    current = (request.args.get('current') or '').strip()
+    try:
+        voices = voice_workshop.custom_voices()
+        current_label = voice_workshop.label(voice_workshop.check_id(current)) if current else ''
+    except Exception as exc:
+        return _workshop_fail(exc)
+    return jsonify({'voices': voices, 'current_label': current_label})
+
+
+def voices_sync_route():
+    try:
+        voices = voice_workshop.sync()
+    except Exception as exc:
+        return _workshop_fail(exc)
+    return ok(f'Своих голосов в проектах ключей: {len(voices)}.', voices=voices)
+
+
+def voices_design_route():
+    form = request.form
+    try:
+        voice = voice_workshop.design(form.get('description', ''), (form.get('name') or '').strip(),
+                                      (form.get('gender') or '').strip(), (form.get('language') or '').strip())
+    except Exception as exc:
+        return _workshop_fail(exc)
+    return ok(f'Голос «{voice["name"] or voice["id"]}» создан.', voice=voice)
+
+
+def voices_clone_route():
+    source, consent = request.files.get('source'), request.files.get('consent')
+    try:
+        voice = voice_workshop.clone(source.read() if source else b'', consent.read() if consent else b'',
+                                     (request.form.get('name') or '').strip())
+    except Exception as exc:
+        return _workshop_fail(exc)
+    return ok(f'Голос «{voice["name"] or voice["id"]}» склонирован.', voice=voice)
+
+
+def voices_delete_route(voice_id):
+    try:
+        voice_workshop.delete(voice_id)
+    except Exception as exc:
+        return _workshop_fail(exc)
+    return ok('Голос удалён из проекта Google.')
+
+
+def voices_sample_route(voice_id):
+    try:
+        path = voice_workshop.sample(voice_id)
+    except Exception as exc:
+        return _workshop_fail(exc)
+    return send_file(path, mimetype='audio/wav', max_age=0)
+
+
+def voices_library_route():
+    args = request.args
+    try:
+        data = voice_workshop.library(args.get('search', ''), args.get('gender', ''), args.get('pitch', ''),
+                                      args.get('language', ''))
+    except Exception as exc:
+        return _workshop_fail(exc)
+    return jsonify(data)
+
+
+def voices_draft_route(chat_id):
+    """Черновик описания голоса по личности активного персонажа чата."""
+    settings = get_chat_settings(chat_id)
+    character = character_utils.get_character(settings.get('active_character_id') or '')
+    if not character:
+        return fail('Сначала выберите персонажа.')
+    try:
+        draft = voice_workshop.draft_description(character, settings)
+    except Exception as exc:
+        return _workshop_fail(exc)
+    return ok(f'Черновик написала {draft["model"]}.', **draft)
+
+
+def calls_live_models_route():
+    """Live-модели Gemini из каталога gemini_budget (dropdown в табе «Звонки»)."""
+    try:
+        import gemini_budget as gb
+        models = [{
+            'id': m.get('id'),
+            'label': m.get('label'),
+            'status': m.get('status'),
+        } for m in gb.models(task='live')]
+    except Exception as exc:
+        return jsonify({'models': [], 'error': str(exc)})
+    return jsonify({'models': models, 'default': 'gemini-3.8-live'})
+
+
+def calls_voice_sample_route(voice):
+    """Отдать WAV с короткой фразой выбранным голосом.
+
+    Файл кэшируется в `data/voice_samples/<voice>.wav`. Если его нет -
+    синтезируем через `ai_router.generate(audio=True)` (одна Live-сессия) и
+    кладём туда. Для разных голосов фразы одинаковые - проще сравнивать на
+    слух."""
+    import ai_router
+    name = (voice or '').strip()
+    if not ai_router.voices.is_prebuilt(name):
+        return fail('Голос не из списка prebuilt.', 404)
+    name = ai_router.voices.canonical(name)
+    folder = instance_paths.private_path('voice_samples')
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f'{name}.wav')
+    if not os.path.exists(path):
+        try:
+            result = ai_router.generate(
+                prompt='Привет! Это пример моего голоса - так я буду звучать во время звонков.',
+                model='gemini-3.8-live', audio=True, voice=name)
+            result.save(path)
+        except Exception as exc:
+            logging.exception('[calls] voice sample generation failed')
+            return fail(f'Не удалось сгенерировать семпл голоса: {exc}', 500)
+    return send_file(path, mimetype='audio/wav', max_age=0,
+                     download_name=f'{name}.wav')
+
+
+def calls_state_route(chat_id):
+    """Текущее состояние звонка этого чата (для баннера на chat-странице)."""
+    return jsonify(calls.get_state(chat_id))
+
+
+def calls_active_route():
+    """Все активные звонки (index-страница)."""
+    return jsonify({'calls': calls.list_active()})
+
+
+def calls_start_route(chat_id):
+    """Инициировать исходящий звонок."""
+    if not calls.is_available():
+        return fail(calls.unavailable_reason() or 'Звонки недоступны.')
+    settings = get_chat_settings(chat_id)
+    character_id = settings.get('active_character_id')
+    if not character_id:
+        return fail('Сначала выберите персонажа для чата.')
+    character_data = character_utils.get_character(character_id)
+    if character_data is None:
+        return fail('Персонаж не найден.')
+    chat_info, _ = run_in_telegram_loop(get_chat_info(chat_id))
+    peer_name = (chat_info or {}).get('name', '')
+
+    ok_flag, error = run_in_telegram_loop(calls.start_outgoing_async(
+        chat_id, settings, character_data, peer_name), timeout=90)
+    if not ok_flag:
+        return fail(error or 'Не удалось начать звонок.')
+    return ok('Звонок инициирован.', call=calls.get_state(chat_id))
+
+
+def calls_discard_route(chat_id):
+    """Положить трубку."""
+    ok_flag, error = run_in_telegram_loop(calls.discard_async(chat_id, reason='user'), timeout=15)
+    if not ok_flag:
+        return fail(error or 'Не удалось завершить звонок.')
+    return ok('Звонок завершён.')
+
+
+def calls_transcript_route(call_id):
+    """Отдать транскрипт сохранённого звонка (для раскрытия в истории)."""
+    payload = calls.load_call_artifact(call_id)
+    if payload is None:
+        return fail('Транскрипт не найден.', 404)
+    return jsonify(payload)

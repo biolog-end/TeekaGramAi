@@ -16,6 +16,8 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 import uuid
 
+import ai_router
+
 import instance_paths as paths
 from shared_storage import FileLease, file_lock, read_json, write_json
 
@@ -106,8 +108,8 @@ def _status(row):
 
 
 def _public(row, status):
-    keys_path = paths.ROOT / 'data' / 'instances' / row['id'] / 'api_keys.json'
-    keys = read_json(keys_path, {'keys': []}).get('keys', [])
+    # Ключи общие для всех инстансов: хранилище ai_router.
+    keys = ai_router.keys.list_keys()
     return {'id': row['id'], 'name': row['name'], 'account_name': row['account_name'],
             'port': row['port'], 'url': f'http://127.0.0.1:{row["port"]}/',
             'keys': {provider: sum(1 for key in keys if key.get('provider', 'gemini') == provider and key.get('enabled', True))
@@ -154,17 +156,16 @@ def create(name, account_name='', new_account_name='', gemini_keys='', openai_ke
             raise ValueError('Этот аккаунт используется основным инстансом. Выберите другой.')
         if any(_session_path(row['session']) == _session_path(session) for row in data['instances']):
             raise ValueError('Для этого аккаунта уже создан инстанс.')
-        keys = []
-        for provider, text in [('gemini', gemini_keys), ('openai', openai_keys)]:
-            for key in dict.fromkeys(re.split(r'[,;\s]+', str(text).strip())):
-                if key: keys.append({'id': uuid.uuid4().hex, 'provider': provider, 'key': key, 'label': provider, 'enabled': True})
+        keys = [{'provider': provider, 'key': key, 'label': f'{provider} · {name}'}
+                for provider, text in [('gemini', gemini_keys), ('openai', openai_keys)]
+                for key in dict.fromkeys(re.split(r'[,;\s]+', str(text).strip())) if key]
         used_ports = {row['port'] for row in data['instances']} | {_own['port']}
         port = next((port for port in range(max(5001, _own['port'] + 1), 65536) if port not in used_ports and _free_port(port)), None)
         if port is None: raise ValueError('Не найден свободный порт для инстанса.')
         number = max([int(os.getenv('INSTANCE_NUMBER', 1))] + [row['number'] for row in data['instances']]) + 1
         row = {'id': instance_id, 'name': name, 'account_name': account_name, 'session': session,
                'port': port, 'number': number, 'token': secrets.token_hex(32)}
-        write_json(paths.ROOT / 'data' / 'instances' / instance_id / 'api_keys.json', {'keys': keys})
+        ai_router.keys.import_keys(keys, source='TeekaGramAi')
         write_json(ACCOUNTS_FILE, accounts)
         data['instances'].append(row)
         write_json(CONFIG_FILE, data)

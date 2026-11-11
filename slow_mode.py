@@ -19,7 +19,7 @@ REFRESH_SECONDS = 30
 
 
 class SlowModeClient(TelegramClient):
-    """В нашей отправке SDK возвращает ожидание сразу, в остальных запросах — как раньше."""
+    """В нашей отправке SDK возвращает ожидание сразу, в остальных запросах - как раньше."""
     @property
     def flood_sleep_threshold(self):
         return 0 if _sending.get() else TelegramClient.flood_sleep_threshold.fget(self)

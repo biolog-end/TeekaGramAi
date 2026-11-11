@@ -1,0 +1,100 @@
+{# Отложенная отправка: персонаж пишет сообщение по заданию в назначенное время,
+   затем по желанию включается авто-режим и, если задано, в своё время персонаж
+   прощается и авто-режим выключается. Время - местное время браузера. #}
+<div class="modal" id="schedule-modal">
+    <div class="modal-box" style="max-width:600px;">
+        <div class="modal-head">
+            <h2>Отложенная отправка</h2>
+            <button type="button" class="btn btn-icon" data-close-modal="schedule-modal" aria-label="Закрыть">✕</button>
+        </div>
+
+        <div class="modal-body">
+            <div class="schedule-list-head">Задачи этого чата</div>
+            <div class="schedule-list" id="schedule-list">
+                <div class="field-hint">Загрузка…</div>
+            </div>
+
+            <div class="schedule-form">
+                <div class="schedule-list-head">Новая задача</div>
+                <div class="seg" id="schedule-kind" role="tablist" aria-label="Тип задачи">
+                    <button type="button" data-kind="send" class="active">Сообщение</button>
+                    <button type="button" data-kind="leave" id="schedule-kind-leave">Только уход</button>
+                </div>
+
+                <div id="schedule-leave-only" hidden>
+                    <div class="field">
+                        <label for="schedule-leave-only-at">Когда уйти</label>
+                        <div class="schedule-time-row">
+                            <input type="datetime-local" id="schedule-leave-only-at">
+                            <button type="button" class="btn" id="schedule-leave-now">Сейчас</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label for="schedule-leave-only-prompt">Промпт ухода</label>
+                        <textarea id="schedule-leave-only-prompt" rows="2"
+                                  >{{ default_leave_prompt }}</textarea>
+                        <div class="field-hint">
+                            Для авто-режима, который уже включён. В это время персонаж допишет
+                            текущий ответ, если пишет, попрощается в этом чате, и авто-режим
+                            выключится.
+                        </div>
+                    </div>
+                </div>
+
+                <div id="schedule-send-fields">
+                <div class="field">
+                    <label for="schedule-at">Когда отправить</label>
+                    <input type="datetime-local" id="schedule-at">
+                </div>
+                <div class="field">
+                    <label for="schedule-prompt">Что написать</label>
+                    <textarea id="schedule-prompt" rows="3"
+                              placeholder="Например: скинь ссылку на тот мем про кота и спроси, как всем"></textarea>
+                    <div class="field-hint">
+                        Персонаж напишет сообщение по своим обычным настройкам, получив это
+                        задание. Можно оставить пустым - тогда он просто напишет что-нибудь уместное.
+                    </div>
+                </div>
+
+                <label class="switch">
+                    <input type="checkbox" id="schedule-auto">
+                    <span class="track"></span>
+                    <span>Включить авто-режим после отправки</span>
+                </label>
+                <div class="field-hint" style="margin:0 0 10px 42px;">
+                    Как нажатие кнопки авто-режима: с текущими настройками чата, кластерным
+                    или разрозненным режимом.
+                </div>
+
+                <div id="schedule-leave-block" hidden>
+                    <label class="switch">
+                        <input type="checkbox" id="schedule-leave">
+                        <span class="track"></span>
+                        <span>Уйти в определённое время</span>
+                    </label>
+                    <div id="schedule-leave-fields" class="schedule-leave-fields" hidden>
+                        <div class="field">
+                            <label for="schedule-leave-at">Когда уйти</label>
+                            <input type="datetime-local" id="schedule-leave-at">
+                        </div>
+                        <div class="field">
+                            <label for="schedule-leave-prompt">Промпт ухода</label>
+                            <textarea id="schedule-leave-prompt" rows="2"
+                                      >{{ default_leave_prompt }}</textarea>
+                            <div class="field-hint">
+                                В это время персонаж допишет текущий ответ, если пишет, отправит
+                                прощание в этот чат, и авто-режим выключится.
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="modal-foot">
+            <button type="button" class="btn" data-close-modal="schedule-modal">Закрыть</button>
+            <button type="button" class="btn btn-primary" id="schedule-create">Запланировать</button>
+        </div>
+    </div>
+</div>

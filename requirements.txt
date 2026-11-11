@@ -1,11 +1,36 @@
-flask>=2.3.0
-telethon>=1.29.0
-google-generativeai>=0.3.0
-google-auth>=2.23.0
+# Установка: pip install -r requirements.txt
+
+flask>=3.0.0
+# py-tgcalls 3.x требует типы conference-звонков (InputGroupCallSlug,
+# GetGroupCallChainBlocksRequest), которых нет в Telethon 1.40. На 1.45 они есть.
+telethon>=1.45.0
 python-dotenv>=1.0.0
 colorama>=0.4.6
-cryptg>=0.4.0
+# cryptg ускоряет шифрование Telethon, но не нужен для запуска и может не собраться на новой версии Python.
 Pillow>=10.0.0
-aiohttp>=3.8.0
+imageio-ffmpeg>=0.5.1
+aiohttp>=3.9.0
 emoji>=2.8.0
-# pip install -r requirements.txt
+
+# Новый SDK Google - именно он даёт "from google import genai".
+# Старый пакет google-generativeai объявлен устаревшим и НЕ подходит.
+# Если он остался с прошлых версий, его лучше снести:
+#     pip uninstall google-generativeai
+google-genai>=1.20.0
+
+# OpenAI: нужен Responses API (client.responses), он появился в 1.66.
+openai>=1.66.0
+
+# Голосовые звонки: ntgcalls - нативная C++-реализация Telegram-калов, py-tgcalls
+# - питон-биндинг. На Windows есть собранные wheel'ы для 3.11-3.13. scipy нужен
+# для ресемплинга PCM 48k ↔ 16k ↔ 24k между Telegram и Gemini Live.
+# Если ntgcalls/py-tgcalls не поставятся - функциональность звонков просто
+# отключается, остальной бот работает как раньше.
+py-tgcalls>=3.0.0
+scipy>=1.11.0
+numpy>=1.24.0
+
+# Общие библиотеки нейросетей устанавливаются отдельно (start.bat делает это сам,
+# локальная копия в %USERPROFILE% важнее GitHub):
+#   python -m pip install -e "%USERPROFILE%\openai_budget" -e "%USERPROFILE%\gemini_budget" -e "%USERPROFILE%\ai_router"
+# или с GitHub по порядку: openai-budget, gemini-budget, ai-router (github.com/biolog-end).

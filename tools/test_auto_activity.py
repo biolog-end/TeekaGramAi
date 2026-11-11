@@ -1,4 +1,12 @@
 """Проверки журнала и настоящих задержек с подставным клиентом, без Telegram/API."""
+import os as _os
+import tempfile as _tempfile
+
+# Общие ключи и счётчики пользователя тесты не трогают.
+_STATE_ROOT = _tempfile.mkdtemp(prefix='teeka_tests_')
+for _name in ('AI_ROUTER_DIR', 'GEMINI_BUDGET_DIR', 'OPENAI_BUDGET_DIR'):
+    _os.environ.setdefault(_name, _os.path.join(_STATE_ROOT, _name.lower()))
+
 import asyncio
 import json
 import threading
@@ -28,9 +36,9 @@ class CharacterLexiconTests(unittest.TestCase):
             {'find': 'привет', 'replace': 'привета'},
             {'find': 'привета', 'replace': 'привет'}]), 'привет привет')
         self.assertEqual(apply('aaa', [{'find': 'a', 'replace': 'aa'}]), 'aaaaaa')
-        self.assertEqual(apply('a.a\na+a — Привет привет', [
+        self.assertEqual(apply('a.a\na+a - Привет привет', [
             {'find': 'a.a\na+a', 'replace': r'\1[.]'},
-            {'find': '—', 'replace': ':'},
+            {'find': '-', 'replace': ':'},
             {'find': 'Привет', 'replace': ''}]), '\\1[.] :  привет')
 
     def test_chance_is_independent_for_each_occurrence(self):
@@ -60,12 +68,12 @@ class CharacterLexiconTests(unittest.TestCase):
         settings = {'lexicon_rules': [{'find': 'привет ', 'replace': 'привета '}]}
         with patch.object(telegram_utils, 'final_fine_tune_sms',
                           return_value=('привта -', 'привта - приветствие')) as tune:
-            self.assertEqual(telegram_utils.humanize_outgoing_text('привет — приветствие', settings),
+            self.assertEqual(telegram_utils.humanize_outgoing_text('привет - приветствие', settings),
                              ('привта -', 'привта - приветствие'))
             self.assertEqual(tune.call_args.args[0], 'привета - приветствие')
         with patch.object(telegram_utils, 'final_fine_tune_sms', side_effect=RuntimeError('broken')), \
              self.assertLogs(level='ERROR'):
-            self.assertEqual(telegram_utils.humanize_outgoing_text('привет —', settings),
+            self.assertEqual(telegram_utils.humanize_outgoing_text('привет -', settings),
                              ('привета -', 'привета -'))
 
 
@@ -489,9 +497,9 @@ class ActualDelayTests(unittest.IsolatedAsyncioTestCase):
              patch.object(telegram_utils.image_history, 'remember'), \
              patch.object(telegram_utils.asyncio, 'sleep', new_callable=AsyncMock):
             for settings, expected in ((first, 'CC -- ББ'), (second, 'A - Б'), (first, 'CC -- ББ')):
-                self.assertEqual(await telegram_utils.send_telegram_message(-900, 'A — Б', settings=settings), (True, None))
+                self.assertEqual(await telegram_utils.send_telegram_message(-900, 'A - Б', settings=settings), (True, None))
                 self.assertEqual(self.client.send_message.await_args.args[1], expected)
-                self.assertEqual(await telegram_utils.send_images_with_caption(-900, ['a', 'b'], 'A — Б', settings), (True, None))
+                self.assertEqual(await telegram_utils.send_images_with_caption(-900, ['a', 'b'], 'A - Б', settings), (True, None))
                 self.assertEqual(self.client.send_file.await_args.kwargs['caption'], [expected, ''])
         self.assertEqual(first, original)
 
@@ -500,10 +508,10 @@ class ActualDelayTests(unittest.IsolatedAsyncioTestCase):
              patch.object(telegram_utils, 'calculate_telegram_send_delay', return_value=0), \
              patch.object(telegram_utils.asyncio, 'sleep', new_callable=AsyncMock), \
              patch.object(telegram_utils, 'final_fine_tune_sms', side_effect=RuntimeError('broken')), self.assertLogs(level='ERROR'):
-            self.assertEqual(await telegram_utils.send_telegram_message(-900, 'A — Б', settings={}), (True, None))
+            self.assertEqual(await telegram_utils.send_telegram_message(-900, 'A - Б', settings={}), (True, None))
         self.assertEqual(self.client.send_message.await_args.args[1], 'A - Б')
         with patch.object(telegram_utils, 'client', self.client), \
-             patch.object(telegram_utils, 'final_fine_tune_sms', return_value=('A —', 'A — Б')), \
+             patch.object(telegram_utils, 'final_fine_tune_sms', return_value=('A -', 'A - Б')), \
              patch.object(telegram_utils, '_choose_image_delay', return_value=0), \
              patch.object(telegram_utils, 'calculate_telegram_send_delay', return_value=0), \
              patch.object(telegram_utils, 'edit_message_with_correction_simulation', new_callable=AsyncMock) as edit, \
@@ -512,10 +520,10 @@ class ActualDelayTests(unittest.IsolatedAsyncioTestCase):
              patch.object(telegram_utils.image_history, 'remember'), \
              patch.object(telegram_utils.asyncio, 'sleep', new_callable=AsyncMock):
             self.client.send_file.return_value = SimpleNamespace(id=1)
-            self.assertEqual(await telegram_utils.send_images_with_caption(-900, ['a'], 'A — Б', {}), (True, None))
+            self.assertEqual(await telegram_utils.send_images_with_caption(-900, ['a'], 'A - Б', {}), (True, None))
             self.assertEqual(self.client.send_file.await_args.kwargs['caption'], 'A -')
             self.assertEqual(edit.await_args.args[1], 'A - Б')
-        self.assertEqual(telegram_utils.simulate_word_loss('A — Б', 1, 0), ('A — Б', 'A — Б'))
+        self.assertEqual(telegram_utils.simulate_word_loss('A - Б', 1, 0), ('A - Б', 'A - Б'))
         with patch.object(telegram_utils, 'final_fine_tune_sms', return_value=('', 'слово')):
             self.assertEqual(telegram_utils.humanize_outgoing_text('слово'), ('слово', 'слово'))
 

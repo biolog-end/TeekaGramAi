@@ -1,4 +1,4 @@
-{# Продвинутые настройки чата. Значения приходят из get_chat_settings —
+{# Продвинутые настройки чата. Значения приходят из get_chat_settings -
    то есть уже с учётом каскада дефолты → персонаж → этот чат. #}
 <div class="modal" id="settings-modal">
     <div class="modal-box wide">
@@ -13,6 +13,7 @@
                 <button type="button" class="tab" data-tab="tab-auto">Авто-режим</button>
                 <button type="button" class="tab" data-tab="tab-human">Поведение</button>
                 <button type="button" class="tab" data-tab="tab-media">Медиа</button>
+                <button type="button" class="tab" data-tab="tab-voice">Голос</button>
             </div>
 
             <form id="settings-form">
@@ -34,7 +35,7 @@
                         <input type="number" name="temperature" id="temperature" min="0" max="2" step="any"
                                placeholder="По умолчанию у модели"
                                value="{{ chat_settings.get('temperature') if chat_settings.get('temperature') is not none else '' }}">
-                        <div class="field-hint">От 0 до 2: выше — разнообразнее формулировки. Пусто — значение модели.
+                        <div class="field-hint">От 0 до 2: выше - разнообразнее формулировки. Пусто - значение модели.
                             Gemini принимает настройку; у GPT-4.1/4o она тоже работает. Для GPT-5.1/5.2/5.4
                             выключите thinking. Для остальных GPT поддержка не подтверждена, параметр пропускается.
                             Настройка применяется и к цепочке фоллбэков, где поддерживается.</div>
@@ -44,7 +45,7 @@
                         <input type="checkbox" name="enable_thinking"
                                {{ 'checked' if chat_settings.get('enable_thinking') }}>
                         <span class="track"></span>
-                        <span>Режим размышления (thinking) — где поддерживается</span>
+                        <span>Режим размышления (thinking) - где поддерживается</span>
                     </label>
                     <label class="switch">
                         <input type="checkbox" name="reply_include_quote" {{ 'checked' if chat_settings.get('reply_include_quote') }}>
@@ -56,7 +57,7 @@
                     </label>
                     <div class="field-hint" style="margin:0 0 10px 42px;">
                         Например: <code>answer[Я же сказал…]&lt;Андрей&gt;(123)</code>.
-                        Для сообщений персонажа — его имя и <code>(ты)</code>.
+                        Для сообщений персонажа - его имя и <code>(ты)</code>.
                         Оба дополнения необязательны и увеличивают расход токенов.
                     </div>
                     <label class="switch">
@@ -77,11 +78,11 @@
                     <div class="field" style="margin:4px 0 10px 42px; max-width:320px;">
                         <label for="reasoning_effort">Глубина рассуждений OpenAI (reasoning effort)</label>
                         <select name="reasoning_effort" id="reasoning_effort">
-                            {% for value, label in [('low', 'low — быстро, мало токенов'), ('medium', 'medium'), ('high', 'high — максимум')] %}
+                            {% for value, label in [('low', 'low - быстро, мало токенов'), ('medium', 'medium'), ('high', 'high - максимум')] %}
                                 <option value="{{ value }}" {{ 'selected' if (chat_settings.get('reasoning_effort') or 'high') == value }}>{{ label }}</option>
                             {% endfor %}
                         </select>
-                        <div class="field-hint">Действует при включённом thinking для o-серии и gpt-5.x. Рассуждения — это токены вывода, они тоже идут в дневной лимит.</div>
+                        <div class="field-hint">Действует при включённом thinking для o-серии и gpt-5.x. Рассуждения - это токены вывода, они тоже идут в дневной лимит.</div>
                     </div>
 
                     <label class="switch">
@@ -91,8 +92,8 @@
                         <span>Уходить дальше бесплатных лимитов OpenAI</span>
                     </label>
                     <div class="field-hint" style="margin:-4px 0 10px 42px;">
-                        Выключено — генерация останавливается, когда бесплатные токены дня почти
-                        выбраны (с запасом 8 тыс.). Включено — запросы идут дальше и оплачиваются
+                        Выключено - генерация останавливается, когда бесплатные токены дня почти
+                        выбраны (с запасом 8 тыс.). Включено - запросы идут дальше и оплачиваются
                         с баланса по обычным ценам.
                     </div>
 
@@ -119,7 +120,7 @@
                         <span>Показывать модели стикеры картинками</span>
                     </label>
                     <div class="field-hint" style="margin:-4px 0 10px 42px;">
-                        Модель видит превью стикера и его id — может ответить <code>sticker(id=NNN)</code>.
+                        Модель видит превью стикера и его id - может ответить <code>sticker(id=NNN)</code>.
                         Дороже (картинка в промпте на каждый стикер), но контекст точнее.
                         Стикеры из карантина она получает только текстом. Окно чата показывает то же, что и модель.
                     </div>
@@ -127,25 +128,59 @@
 
                 <!-- ---------- Авто-режим ---------- -->
                 <div class="tab-panel" id="tab-auto">
-                    {% if chat_id < 0 %}
                     <div class="section-title">Режим управления аккаунтом</div>
+                    <label class="switch">
+                        <input type="checkbox" name="scattered_chatting_enabled" id="scattered_chatting_enabled"
+                               {% if scattered.config.enabled %}checked{% endif %}>
+                        <span class="track"></span><span>Разрозненный режим</span>
+                    </label>
+                    <div class="field-hint">Кнопка «Включить авто» здесь и на других страницах запускает один общий режим: персонаж отвечает всем, кто написал в личку после запуска. Одновременно ведёт не больше указанного числа чатов, остальные ждут в очереди непрочитанными.</div>
+
+                    <div id="scattered-fields">
+                        <div class="grid-2">
+                            <div class="field">
+                                <label for="scattered_max_threads">Чатов одновременно</label>
+                                <input type="number" name="scattered_max_threads" id="scattered_max_threads"
+                                       min="1" step="1" value="{{ scattered.config.max_threads }}">
+                            </div>
+                        </div>
+                        <div class="field">
+                            <label for="scattered_default_context">Контекст по умолчанию</label>
+                            <textarea name="scattered_default_context" id="scattered_default_context" rows="4">{{ scattered.config.default_context }}</textarea>
+                            <div class="field-hint">Записывается в чат, только если там ещё нет своего контекста.</div>
+                        </div>
+                        <div class="field">
+                            <label for="scattered_blacklist">Блеклист</label>
+                            <textarea name="scattered_blacklist" id="scattered_blacklist" rows="3"
+                                      placeholder="@username или id, по одному в строке">{{ scattered.config.blacklist|join('\n') }}</textarea>
+                            <div class="field-hint">Этим людям персонаж не отвечает. Действует сразу после сохранения.</div>
+                        </div>
+                    </div>
+
+                    {% if chat_id < 0 %}
                     <label class="switch">
                         <input type="checkbox" name="cluster_chatting_enabled" id="cluster_chatting_enabled"
                                {% if chat_settings.get('cluster_chatting_enabled', false) %}checked{% endif %}>
                         <span class="track"></span><span>Кластерный чатинг для этой группы</span>
                     </label>
-                    <div class="field-hint">Когда авто-режим включён в группе, аккаунт следит за личными сообщениями участников группы. Один личный разговор активен, остальные ждут очереди. Режим эксклюзивен для этого аккаунта.</div>
+                    <div class="field-hint">Когда авто-режим включён в группе, персонаж сам отвечает в личке любому участнику группы, который ему написал. Один личный разговор активен, остальные ждут очереди. Режим эксклюзивен для этого аккаунта.</div>
+                    {% endif %}
+
+                    <div class="branch-box">
+                    <div class="branch-box-title">Переписка в личке</div>
+                    <div class="field-hint">Командой <code>write_person()</code> персонаж уходит отсюда в личку к другому человеку (описание команды - в «Системных командах» персонажа). Пока он там, этот чат ждёт, а в личке он знает, что здесь происходило. Закончив (<code>exit()</code> или молчание), он записывает разговор в память и сразу делает один ход здесь.</div>
                     <label class="switch">
                         <input type="checkbox" name="cluster_no_commitment" id="cluster_no_commitment"
                                {% if chat_settings.get('cluster_no_commitment', false) %}checked{% endif %}>
                         <span class="track"></span><span>Без обязательств</span>
                     </label>
-                    <div class="field-hint">Личные саб-сессии закрываются без обращения к модели памяти и без записи в память персонажа.</div>
+                    <div class="field-hint">Лички закрываются без обращения к модели памяти и без записи в память персонажа.</div>
                     <div class="field">
-                        <label for="cluster_dm_idle_minutes">Вернуться в группу после молчания в личке, минут</label>
+                        <label for="cluster_dm_idle_minutes">Вернуться назад после молчания в личке, минут</label>
                         <input type="number" step="0.1" min="0.1" name="cluster_dm_idle_minutes" id="cluster_dm_idle_minutes"
                                value="{{ chat_settings.get('cluster_dm_idle_minutes', 4) }}">
                     </div>
+                    {% if chat_id < 0 %}
                     {% set dm_overrides = chat_settings.get('cluster_dm_settings_overrides', {}) %}
                     <input type="hidden" name="cluster_dm_overrides_present" value="1">
                     <details class="field">
@@ -195,30 +230,64 @@
                             <div class="field"><label>Следующая картинка, до</label><input type="number" step="0.1" min="0" name="cluster_dm_image_additional_delay_max" value="{{ dm_overrides.get('image_additional_delay_max', '') }}" placeholder="Основное: {{ chat_settings.get('image_additional_delay_max', 0.8) }}"></div>
                         </div>
                     </details>
-                    <div class="field">
+                    <div class="branch-box-sub">Промпты</div>
+                    <div class="field tone-branch">
                         <label for="cluster_dm_prompt">Системный контекст при переходе из группы в личку</label>
                         <textarea name="cluster_dm_prompt" id="cluster_dm_prompt" rows="7">{{ chat_settings.get('cluster_dm_prompt', '') }}</textarea>
                         <div class="field-hint">Маркеры: {group_name}, {dm_name}, {group_context}, {dm_context}. Команды exit() и ignore(минуты) доступны только в личке.</div>
                     </div>
-                    <div class="field">
+                    <div class="field tone-return">
                         <label for="cluster_group_prompt">Системный контекст при временном возвращении в группу</label>
                         <textarea name="cluster_group_prompt" id="cluster_group_prompt" rows="5">{{ chat_settings.get('cluster_group_prompt', '') }}</textarea>
+                        <div class="field-hint">Один ответ в группе, пока персонаж в личке: когда его упомянули или ответили на его сообщение.</div>
                     </div>
-                    <div class="field">
+                    <div class="field tone-after">
+                        <label for="cluster_group_after_prompt">Системный контекст при возвращении в группу после лички</label>
+                        <textarea name="cluster_group_after_prompt" id="cluster_group_after_prompt" rows="5">{{ chat_settings.get('cluster_group_after_prompt', '') }}</textarea>
+                        <div class="field-hint">Один ход в группе сразу после конца лички. Пусто - без этого хода.</div>
+                    </div>
+                    <div class="field tone-memtask">
                         <label for="cluster_context_prompt">Задание модели памяти для первого контекста лички</label>
                         <textarea name="cluster_context_prompt" id="cluster_context_prompt" rows="5">{{ chat_settings.get('cluster_context_prompt', '') }}</textarea>
                     </div>
+                    {% else %}
+                    <div class="field tone-return">
+                        <label for="dm_branch_return_after_messages">Вернуться сюда на один ответ, когда здесь наберётся сообщений</label>
+                        <input type="number" step="1" min="0" name="dm_branch_return_after_messages" id="dm_branch_return_after_messages"
+                               value="{{ chat_settings.get('dm_branch_return_after_messages', 3) }}">
+                        <div class="field-hint">Пока персонаж в другой личке. 0 - не возвращаться до конца того разговора.</div>
+                    </div>
+                    <div class="branch-box-sub">Промпты</div>
+                    <div class="field tone-branch">
+                        <label for="dm_branch_prompt">Системный контекст при переходе из этой лички в другую</label>
+                        <textarea name="dm_branch_prompt" id="dm_branch_prompt" rows="7">{{ chat_settings.get('dm_branch_prompt', '') }}</textarea>
+                        <div class="field-hint">Маркеры: {origin_name}, {dm_name}, {origin_context}, {dm_context}. Команды exit() и ignore(минуты) работают только в той личке.</div>
+                    </div>
+                    <div class="field tone-return">
+                        <label for="dm_branch_return_prompt">Системный контекст при временном возвращении сюда</label>
+                        <textarea name="dm_branch_return_prompt" id="dm_branch_return_prompt" rows="5">{{ chat_settings.get('dm_branch_return_prompt', '') }}</textarea>
+                    </div>
+                    <div class="field tone-after">
+                        <label for="dm_branch_after_prompt">Системный контекст при возвращении сюда после лички</label>
+                        <textarea name="dm_branch_after_prompt" id="dm_branch_after_prompt" rows="5">{{ chat_settings.get('dm_branch_after_prompt', '') }}</textarea>
+                        <div class="field-hint">Один ход здесь сразу после конца той лички. Пусто - без этого хода.</div>
+                    </div>
+                    <div class="field tone-memtask">
+                        <label for="dm_branch_context_prompt">Задание модели памяти для первого контекста лички</label>
+                        <textarea name="dm_branch_context_prompt" id="dm_branch_context_prompt" rows="5">{{ chat_settings.get('dm_branch_context_prompt', '') }}</textarea>
+                    </div>
                     {% endif %}
+                    </div>
                     <label class="switch">
                         <input type="checkbox" name="auto_fallback_enabled" id="auto_fallback_enabled"
                                {% if chat_settings.get('auto_fallback_enabled', true) %}checked{% endif %}>
                         <span class="track"></span><span>Цепочка запасных моделей</span>
                     </label>
-                    <div class="field-hint">Для каждого ответа начинаем с первой модели. Ошибка на всех ключах или исчерпанная квота — переход к следующей. Модели бесплатного предложения GPT пропускаются до выхода за бюджет, даже если платное превышение включено.</div>
+                    <div class="field-hint">Для каждого ответа начинаем с первой модели. Ошибка на всех ключах или исчерпанная квота - переход к следующей. Модели бесплатного предложения GPT пропускаются до выхода за бюджет, даже если платное превышение включено.</div>
                     <div id="fallback-editor">
                         <div class="section-title">Порядок моделей в авто-режиме</div>
-                        <textarea name="auto_fallback_models" id="auto_fallback_models" hidden>{{ chat_settings.get('auto_fallback_models', ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.5-flash-lite', 'gpt-5.4', 'gpt-5.4-mini']) | join('\n') }}</textarea>
-                        <div id="fallback-rows"></div>
+                        <textarea name="auto_fallback_models" id="auto_fallback_models" hidden>{{ chat_settings.get('auto_fallback_models', default_fallback_chain) | join('\n') }}</textarea>
+                        <div id="fallback-rows" data-default-chain="{{ default_fallback_chain | join(',') }}"></div>
                         <datalist id="fallback-model-catalog"></datalist>
                         <div class="btn-row">
                             <button type="button" class="btn btn-sm" id="fallback-add">Добавить модель</button>
@@ -256,12 +325,38 @@
                         <input type="number" step="0.1" min="0" name="auto_mode_no_reply_timeout"
                                id="auto_mode_no_reply_timeout"
                                value="{{ chat_settings.get('auto_mode_no_reply_timeout', 4.0) }}">
-                        <div class="field-hint">Здесь минуты, в отличие от полей выше — там секунды.</div>
+                        <div class="field-hint">Здесь минуты, в отличие от полей выше - там секунды.</div>
                     </div>
 
                     <div class="field">
                         <label for="auto_mode_no_reply_suffix">Что дописать в промпт при молчании</label>
                         <textarea name="auto_mode_no_reply_suffix" id="auto_mode_no_reply_suffix" rows="3">{{ chat_settings.get('auto_mode_no_reply_suffix', '') }}</textarea>
+                    </div>
+
+                    <div class="section-title" style="margin-top:14px;">Нейро-таймер</div>
+                    <div class="field">
+                        <label class="check">
+                            <input type="checkbox" name="neuro_timer_enabled" id="neuro_timer_enabled"
+                                   {{ 'checked' if chat_settings.get('neuro_timer_enabled') }}>
+                            Ждать до времени, которое модель написала в начале ответа
+                        </label>
+                        <div class="field-hint">
+                            Модель уже пишет таймстамп <code>[YYYY-MM-DD HH:MM:SS]</code> в начале
+                            ответа. С этой галочкой авто-режим ждёт до того момента, а потом печатает.
+                            Время в прошлом игнорируется. Только авто-режим, кнопка «Отправить» не ждёт.
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label for="neuro_timer_offline_limit_s">Офлайн-окно, сек</label>
+                        <input type="number" step="1" min="0" name="neuro_timer_offline_limit_s"
+                               id="neuro_timer_offline_limit_s"
+                               value="{{ chat_settings.get('neuro_timer_offline_limit_s', 900) }}">
+                        <div class="field-hint">
+                            Столько секунд бот не читает чат, пока ждёт время модели.
+                            Если за это окно пришло сообщение, ход отменяется и генерируется заново.
+                            После окна каждое новое сообщение тоже отменяет и перегенерирует.
+                            0 - сразу слушать (без офлайна).
+                        </div>
                     </div>
                 </div>
 
@@ -331,7 +426,7 @@
                         </div>
                         {% endfor %}
                     </div>
-                    <div class="field-hint">Сначала печать подписи, потом выбор всех картинок. Во время выбора — онлайн, без отметок прочтения в этом чате.</div>
+                    <div class="field-hint">Сначала печать подписи, потом выбор всех картинок. Во время выбора - онлайн, без отметок прочтения в этом чате.</div>
 
                     <div class="section-title">Лексикон персонажа</div>
                     <div class="field-hint">Замены текста и подписей перед опечатками, сверху вниз.
@@ -346,7 +441,7 @@
                     <div class="section-title">Опечатки</div>
                     <div class="field-hint" style="margin-bottom:10px;">
                         Вероятность на символ. Сообщение отправляется с опечаткой, а потом
-                        правится — как это делают люди. 0 — выключить.
+                        правится - как это делают люди. 0 - выключить.
                     </div>
                     <div class="grid-2">
                         <div class="field">
@@ -401,7 +496,7 @@
                         <label for="image_history_ttl_hours">Хранить связь отправленной картинки с её кодом, часов</label>
                         <input type="number" name="image_history_ttl_hours" id="image_history_ttl_hours" step="0.1" min="0"
                                value="{{ chat_settings.get('image_history_ttl_hours', 168) }}">
-                        <div class="field-hint">При выключенном просмотре фото модель видит <code>image(код)</code> и описание вашей картинки. Очистка раз в минуту. 0 — не хранить.</div>
+                        <div class="field-hint">При выключенном просмотре фото модель видит <code>image(код)</code> и описание вашей картинки. Очистка раз в минуту. 0 - не хранить.</div>
                     </div>
                     <label class="switch">
                         <input type="checkbox" name="ignore_all_media" id="ignore_all_media"
@@ -431,6 +526,216 @@
                                    {{ 'checked' if chat_settings.get('can_see_files_pdf', True) }}>
                             <span class="track"></span><span>Читает PDF</span>
                         </label>
+                    </div>
+                </div>
+
+                <!-- ---------- Голос: голосовые сообщения и звонки ---------- -->
+                <div class="tab-panel" id="tab-voice">
+                    <div class="field">
+                        <label for="voice_name">Голос персонажа</label>
+                        <select name="voice_name" id="voice_name">
+                            <option value="{{ chat_settings.get('voice_name', 'Puck') }}">{{ chat_settings.get('voice_name', 'Puck') }}</option>
+                        </select>
+                        <div class="field-hint">Голос звонков. Голосовые сообщения берут его же, если ниже не выбран свой.</div>
+                        <div class="btn-row">
+                            <button type="button" class="btn btn-sm" id="calls-preview-voice">Прослушать</button>
+                            <span class="field-hint" id="calls-preview-status" style="margin-left:8px"></span>
+                        </div>
+                        <audio id="calls-preview-audio" hidden></audio>
+                    </div>
+
+                    <div class="section-title">Голосовые сообщения</div>
+                    <div class="field-hint">Персонаж отправляет голосовое командой <code>voice(текст)</code>. Она описана в «Системных командах» персонажа: если удалить оттуда эту строку, модель перестанет знать, что умеет слать голосовые.</div>
+
+                    <div class="field">
+                        <label for="voice_message_voice">Голос голосовых сообщений</label>
+                        <select name="voice_message_voice" id="voice_message_voice">
+                            {% set saved_message_voice = chat_settings.get('voice_message_voice', '') %}
+                            <option value="">Как у персонажа ({{ chat_settings.get('voice_name', 'Puck') }})</option>
+                            {% if saved_message_voice %}
+                            <option value="{{ saved_message_voice }}" selected>{{ saved_message_voice }}</option>
+                            {% endif %}
+                        </select>
+                        <div class="btn-row">
+                            <button type="button" class="btn btn-sm" id="vw-open">Мастерская голосов</button>
+                            <button type="button" class="btn btn-sm" id="vw-preview-selected">Прослушать</button>
+                        </div>
+                        <div class="field-hint">Голоса по описанию, клоны и голоса библиотеки Google звучат только в голосовых: звонки идут голосом персонажа выше.</div>
+                    </div>
+
+                    <div class="field">
+                        <label for="voice_tts_model">Модель озвучки</label>
+                        <select name="voice_tts_model" id="voice_tts_model">
+                            {# Фолбэк на случай, если JS не успел подтянуть каталог. #}
+                            <option value="{{ chat_settings.get('voice_tts_model', 'gemini-3.8-flash-tts') }}">{{ chat_settings.get('voice_tts_model', 'gemini-3.8-flash-tts') }}</option>
+                        </select>
+                        <div class="field-hint" id="voice-tts-hint">Если у модели кончится квота, озвучка пойдёт дальше по TTS-лестнице ai_router. Квоты Google считаются на проект, а не на ключ: ключи одного проекта делят лимит.</div>
+                    </div>
+
+                    <label class="switch">
+                        <input type="checkbox" name="voice_enhance_enabled" id="voice_enhance_enabled"
+                               {{ 'checked' if chat_settings.get('voice_enhance_enabled') }}>
+                        <span class="track"></span>
+                        <span>Улучшать качество аудио</span>
+                    </label>
+                    <div class="field-hint">Перед озвучкой текст голосового и последние сообщения переписки (только текст: без медиа, персонажа и памяти) уходят модели улучшения. Она расставляет эмоциональные теги вроде <code>[sad]</code> и <code>[laughs]</code>. Если модель изменит сам текст или не ответит, голосовое озвучится без тегов.</div>
+                    <div class="field">
+                        <label for="voice_enhance_model">Модель улучшения</label>
+                        <select name="voice_enhance_model" id="voice_enhance_model">
+                            {% set saved_enhance_model = chat_settings.get('voice_enhance_model', '') %}
+                            <option value="" {{ 'selected' if not saved_enhance_model }}>Автоматически: самая умная бесплатная GPT{{ ' (сейчас ' ~ voice_enhance_auto ~ ')' if voice_enhance_auto }}</option>
+                            {% if saved_enhance_model and saved_enhance_model not in model_options|map(attribute='id')|list %}
+                            <option value="{{ saved_enhance_model }}" selected>{{ saved_enhance_model }} (сохранена ранее)</option>
+                            {% endif %}
+                            {% for model in model_options %}
+                            <option value="{{ model.id }}" {{ 'selected' if model.id == saved_enhance_model }}>{{ model.provider|upper }} · {{ model.label }} · {{ model.price }} · {{ ('есть Free Tier' if model.provider == 'gemini' else 'бесплатная') if model.free_tier else ('платная' if model.free_tier is sameas false else 'тариф неизвестен') }}{% if model.get('access_note') %} · {{ model.access_note }}{% endif %}</option>
+                            {% endfor %}
+                        </select>
+                        <div class="field-hint">«Автоматически» - лучшая GPT из бесплатного дневного пула OpenAI, при её сбое - следующие бесплатные. Выбранная модель работает одна.</div>
+                    </div>
+                    <div class="field">
+                        <label for="voice_enhance_context_messages">Сколько сообщений переписки дать для настроения</label>
+                        <input type="number" name="voice_enhance_context_messages" id="voice_enhance_context_messages" min="0" max="200"
+                               value="{{ chat_settings.get('voice_enhance_context_messages', 20) }}">
+                    </div>
+                    <div class="field">
+                        <label for="voice_enhance_prompt">Промпт улучшения</label>
+                        <textarea name="voice_enhance_prompt" id="voice_enhance_prompt" rows="8">{{ chat_settings.get('voice_enhance_prompt', '') }}</textarea>
+                        <div class="field-hint">Гайд по тегам для модели улучшения.</div>
+                    </div>
+
+                    <div class="section-title">Псевдо-запись</div>
+                    <div class="field-hint">Пока голосовое озвучивается, персонаж «записывает» его. После каждой попытки он с заданным шансом прерывается, будто запись не задалась, и начинает снова. Когда аудио готово, он записывает ровно столько, сколько оно длится, и отправляет.</div>
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="voice_record_attempt_s_min">Попытка, от (сек)</label>
+                            <input type="number" step="0.1" min="0.5" name="voice_record_attempt_s_min" id="voice_record_attempt_s_min"
+                                   value="{{ chat_settings.get('voice_record_attempt_s_min', 2.0) }}">
+                        </div>
+                        <div class="field">
+                            <label for="voice_record_attempt_s_max">Попытка, до (сек)</label>
+                            <input type="number" step="0.1" min="0.5" name="voice_record_attempt_s_max" id="voice_record_attempt_s_max"
+                                   value="{{ chat_settings.get('voice_record_attempt_s_max', 6.0) }}">
+                        </div>
+                    </div>
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="voice_record_break_chance">Шанс прерваться</label>
+                            <input type="number" step="0.05" min="0" max="1" name="voice_record_break_chance" id="voice_record_break_chance"
+                                   value="{{ chat_settings.get('voice_record_break_chance', 0.3) }}">
+                            <div class="field-hint">От 0 до 1 после каждой попытки. 0 - записывает без перерывов.</div>
+                        </div>
+                        <div class="field">
+                            <label for="voice_record_break_s_min">Перерыв, от (сек)</label>
+                            <input type="number" step="0.1" min="0" name="voice_record_break_s_min" id="voice_record_break_s_min"
+                                   value="{{ chat_settings.get('voice_record_break_s_min', 1.0) }}">
+                        </div>
+                        <div class="field">
+                            <label for="voice_record_break_s_max">Перерыв, до (сек)</label>
+                            <input type="number" step="0.1" min="0" name="voice_record_break_s_max" id="voice_record_break_s_max"
+                                   value="{{ chat_settings.get('voice_record_break_s_max', 4.0) }}">
+                        </div>
+                    </div>
+
+                    <div class="section-title">Звонки</div>
+                    <div class="field-hint" id="calls-unavailable" hidden></div>
+
+                    <label class="switch">
+                        <input type="checkbox" name="calls_enabled" id="calls_enabled"
+                               {{ 'checked' if chat_settings.get('calls_enabled') }}>
+                        <span class="track"></span>
+                        <span>Бот отвечает на входящие голосовые звонки от этого собеседника</span>
+                    </label>
+                    <div class="field-hint">Исходящий звонок можно начать кнопкой звонка в шапке - независимо от этой галочки.</div>
+
+                    <label class="switch">
+                        <input type="checkbox" name="calls_accept_from_all" id="calls_accept_from_all"
+                               {{ 'checked' if chat_settings.get('calls_accept_from_all') }}>
+                        <span class="track"></span>
+                        <span>Принимать звонки от всех (не только от этого собеседника)</span>
+                    </label>
+                    <div class="field-hint">Сохрани «как дефолт», чтобы бот брал трубку в любом чате, где настройка не переопределена.</div>
+
+                    <div class="field">
+                        <label for="calls_live_model">Live-модель Gemini</label>
+                        <select name="calls_live_model" id="calls_live_model">
+                            {# Фолбэк на случай, если JS не успел подтянуть каталог. #}
+                            <option value="{{ chat_settings.get('calls_live_model', 'gemini-3.8-live') }}">{{ chat_settings.get('calls_live_model', 'gemini-3.8-live') }}</option>
+                        </select>
+                        <div class="field-hint">Серии <code>-live</code> и <code>native-audio</code>. Бесплатные ключи считают только TPM.</div>
+                    </div>
+
+                    <div class="field">
+                        <label for="calls_phone_prompt">Инструкции разговора</label>
+                        <textarea name="calls_phone_prompt" id="calls_phone_prompt" rows="6"
+                                >{{ chat_settings.get('calls_phone_prompt', '') }}</textarea>
+                        <div class="field-hint">Полностью задаёт правила разговора.</div>
+                    </div>
+
+                    <label class="switch">
+                        <input type="checkbox" name="calls_save_recording"
+                               {{ 'checked' if chat_settings.get('calls_save_recording', True) }}>
+                        <span class="track"></span>
+                        <span>Сохранять запись звонка (WAV в data/calls/)</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" name="calls_memory_log"
+                               {{ 'checked' if chat_settings.get('calls_memory_log', True) }}>
+                        <span class="track"></span>
+                        <span>Записывать звонок в память персонажа</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" name="calls_memory_transcript"
+                               {{ 'checked' if chat_settings.get('calls_memory_transcript', True) }}>
+                        <span class="track"></span>
+                        <span>Писать в память транскрипт разговора</span>
+                    </label>
+                    <div class="field-hint" style="margin-top:-6px">Выключено - в памяти остаётся только факт звонка: дата, длительность, кто кому. Содержимое разговора не запоминается.</div>
+
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="calls_reply_pause_ms">Пауза перед ответом, мс</label>
+                            <input type="number" name="calls_reply_pause_ms" id="calls_reply_pause_ms" min="100" max="3000" step="50"
+                                   value="{{ chat_settings.get('calls_reply_pause_ms', 500) }}">
+                            <div class="field-hint">Сколько тишины ждать, прежде чем ответить. Меньше - быстрее, но бот может влезть, пока ты подбираешь слово.</div>
+                        </div>
+                        <div class="field">
+                            <label for="calls_barge_in_ms">Перебить бота, мс</label>
+                            <input type="number" name="calls_barge_in_ms" id="calls_barge_in_ms" min="0" max="3000" step="50"
+                                   value="{{ chat_settings.get('calls_barge_in_ms', 400) }}">
+                            <div class="field-hint">Сколько говорить без паузы, чтобы бот замолчал. Короткое «угу» не перебивает, но бот на него ответит. 0 - договаривает начатое.</div>
+                        </div>
+                    </div>
+
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="calls_speech_rms">Порог шума (RMS)</label>
+                            <input type="number" name="calls_speech_rms" id="calls_speech_rms" min="50" max="5000" step="25"
+                                   value="{{ chat_settings.get('calls_speech_rms', 300) }}">
+                            <div class="field-hint">С какой громкости PCM-поток считается речью, а не фоном. Выше - бот игнорирует больше шумов (клавиатура, эхо), ниже - острее реагирует на шёпот. 300 - обычный микрофон телефона после шумодава.</div>
+                        </div>
+                    </div>
+
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="calls_max_duration_s">Макс. длительность, сек</label>
+                            <input type="number" name="calls_max_duration_s" id="calls_max_duration_s" min="10"
+                                   value="{{ chat_settings.get('calls_max_duration_s', 300) }}">
+                        </div>
+                        <div class="field">
+                            <label for="calls_silence_timeout_s">Таймаут тишины, сек</label>
+                            <input type="number" name="calls_silence_timeout_s" id="calls_silence_timeout_s" min="0"
+                                   value="{{ chat_settings.get('calls_silence_timeout_s', 30) }}">
+                            <div class="field-hint">0 - не вешать трубку по тишине.</div>
+                        </div>
+                        <div class="field">
+                            <label for="calls_history_recent_messages">Сколько недавних сообщений дать модели для контекста</label>
+                            {# Пусто = наследовать общий лимит истории чата. #}
+                            <input type="number" name="calls_history_recent_messages" id="calls_history_recent_messages" min="0" max="200"
+                                   placeholder="как в чате: {{ chat_settings.get('num_messages_to_fetch', 65) }}"
+                                   value="{{ chat_settings.get('calls_history_recent_messages') or '' }}">
+                            <div class="field-hint">Пусто или 0 - столько же, сколько «сообщений истории» в табе «Генерация».</div>
+                        </div>
                     </div>
                 </div>
             </form>

@@ -58,6 +58,16 @@
 
     Дождитесь завершения установки всех пакетов.
 
+3.  С нейросетями программа работает через [ai_router](https://github.com/biolog-end/ai-router) - мою отдельную библиотеку, которая хранит API-ключи и переключается между ключами и моделями, когда кончается лимит. Ей нужны [gemini-budget](https://github.com/biolog-end/gemini-budget) и [openai-budget](https://github.com/biolog-end/openai-budget), а в `requirements.txt` их нет, поэтому поставьте все три этими командами, строго по порядку:
+
+    ```bash
+    pip install git+https://github.com/biolog-end/gemini-budget.git
+    pip install git+https://github.com/biolog-end/openai-budget.git
+    pip install git+https://github.com/biolog-end/ai-router.git
+    ```
+
+    (Если запускать программу через `start.bat`, он сделает это сам при первом запуске (￣▽￣)ゞ)
+
 ## Особенные для этого проекта шаги
 ## Шаг 4: Создание необходимых файлов и папок
 

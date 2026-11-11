@@ -83,6 +83,6 @@ async function test() {
     assert.equal(element('activity-log').children.length, 0);
     ui.receive({ instance_id: 0, run_id: 5, entry: entry(107, 'idle', 'Из прошлого процесса') });
     assert.equal(element('auto-activity').hidden, true);
-    console.log('Журнал: таймер, восстановление, порядок событий, текст и лимит строк — OK');
+    console.log('Журнал: таймер, восстановление, порядок событий, текст и лимит строк - OK');
 }
 test().catch(error => { console.error(error); process.exitCode = 1; });

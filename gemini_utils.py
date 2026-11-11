@@ -1,305 +1,250 @@
-import os
+"""Генерация ответов через общую библиотеку ai_router (Gemini и OpenAI).
+
+Ключи, перебор ключей, учёт квот, сборка запроса под провайдера и разбор ответа живут
+в ai_router. Здесь - настройки чата → параметры запроса, generation_log.txt и тексты
+ошибок, которые ждут остальные модули: (text, error_message).
+"""
+
 import logging
-from google import genai
-from google.genai import types
-import google.auth
-from google.api_core import exceptions as google_exceptions
+import math
+import os
+import re
+
+import ai_router
 from colorama import Fore, init
-import base64 
+
+import gemini_models
+import instance_paths
+import key_pool
+import openai_models
+import providers
+from auto_activity import emit
 
 init(autoreset=True)
 
-GENERATION_LOG_FILE = "generation_log.txt"
-BASE_GEMENI_MODEL = os.getenv("DEFAULT_GEMINI_MODEL", "gemini-2.0-flash")
+GENERATION_LOG_FILE = (str(instance_paths.ROOT / 'logs' / f'generation_{instance_paths.INSTANCE_ID}.txt')
+                       if instance_paths.IS_MANAGED else "generation_log.txt")
+BASE_GEMENI_MODEL = os.getenv("DEFAULT_GEMINI_MODEL", gemini_models.DEFAULT_MODEL)
 
-gemini_client = None
+# Допустимые значения reasoning.effort у OpenAI - общие для o-серии и gpt-5.x.
+REASONING_EFFORTS = ('low', 'medium', 'high')
+DEFAULT_GEMINI_TIMEOUT_S = 300
+
+# finish_reason Gemini, при которых ответ оборван фильтром, а не закончен моделью.
+SAFETY_FINISH_REASONS = ('SAFETY', 'PROHIBITED_CONTENT', 'IMAGE_SAFETY', 'BLOCKLIST', 'SPII')
+_SAFETY_ERROR_RE = re.compile(
+    r"Заблокировано Gemini|Отказ модели|content_filter|\b(?:" + "|".join(SAFETY_FINISH_REASONS) + r")\b")
+
+
+def is_safety_error(error_message):
+    """Ошибка генерации - это отказ фильтра безопасности (Gemini block / finish_reason,
+    OpenAI refusal / content_filter), а не сбой сети или квоты."""
+    return bool(error_message) and bool(_SAFETY_ERROR_RE.search(str(error_message)))
+
 
 def init_gemini_client():
-    """Инициализирует клиент Gemini API."""
-    global gemini_client, BASE_GEMENI_MODEL
-    logging.info("Инициализация клиента Gemini...")
+    """Переносит старые ключи инстанса в общее хранилище и проверяет, есть ли чем ходить в API."""
+    logging.info("Инициализация общего хранилища ключей ai_router...")
+    key_pool.load_keys()
+    key_pool.import_from_env()
+
+    status = key_pool.get_status()
+    if not status['total']:
+        logging.error(Fore.RED + "Ни один провайдер не настроен: нет API-ключей. Генерация недоступна.")
+        return None
+    per = ', '.join(f"{providers.LABELS[p]} {v['available']}/{v['total']}"
+                    for p, v in status['providers'].items() if v['total'])
+    logging.info(Fore.GREEN + f"Ключи ai_router: {status['total']} шт. ({per}).")
+
+    retired_reason = gemini_models.is_retired(BASE_GEMENI_MODEL)
+    if retired_reason:
+        logging.error(Fore.RED + f"Модель по умолчанию '{BASE_GEMENI_MODEL}' больше не работает. {retired_reason}")
+    return key_pool
+
+
+def parse_temperature(value):
+    """Пусто - выбор модели; иначе конечное число в диапазоне 0–2."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
     try:
-        api_key = os.getenv("GOOGLE_API_KEY", "").strip()
-        if not api_key:
-             logging.info("GOOGLE_API_KEY не найден, попытка использовать Application Default Credentials (ADC)...")
-             try:
-                 credentials, project_id = google.auth.default()
-                 gemini_client = genai.Client() 
-                 logging.info(f"Используются ADC. Project ID: {project_id}")
-             except google.auth.exceptions.DefaultCredentialsError:
-                 raise ValueError("GOOGLE_API_KEY не установлен и Application Default Credentials не найдены.")
-        else:
-             logging.info("Используется GOOGLE_API_KEY из переменных окружения.")
-             gemini_client = genai.Client(api_key=api_key) 
+        result = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Температура должна быть числом от 0 до 2 или пустым полем.') from exc
+    if isinstance(value, bool) or not math.isfinite(result) or not 0 <= result <= 2:
+        raise ValueError('Температура должна быть от 0 до 2.')
+    return result
 
-        gemini_client.models.list()
-        logging.info(Fore.GREEN + "Клиент Gemini создан и аутентифицирован.")
 
-        try:
-             full_model_name = f'{BASE_GEMENI_MODEL}'
-             gemini_client.models.get(model=full_model_name)
-             logging.info(Fore.GREEN + f"Базовая модель '{BASE_GEMENI_MODEL}' (проверена как '{full_model_name}') доступна.")
-        except Exception as model_err:
-             logging.warning(Fore.YELLOW + f"Предупреждение: Не удалось проверить доступность модели '{BASE_GEMENI_MODEL}': {model_err}")
-             logging.warning(Fore.YELLOW + f"Убедитесь, что модель '{BASE_GEMENI_MODEL}' существует и доступна вашему ключу/аккаунту.")
+def build_generation_config(settings, model_name, cache_key=None):
+    """Параметры запроса ai_router из настроек чата - общие для ручной генерации и авто-режима.
 
-        return gemini_client 
-
-    except ValueError as e:
-        logging.error(Fore.RED + f"Ошибка инициализации Gemini: {e}")
-        gemini_client = None
-        return None
-    except Exception as e:
-        logging.error(Fore.RED + f"Неожиданная ошибка при инициализации Gemini: {e}", exc_info=True)
-        gemini_client = None
-        return None
-
-def generate_chat_reply_original(model_name, system_prompt, chat_history, config=None):
+    cache_key - стабильный ключ чата для prompt-кэша OpenAI (prompt_cache_key): один и тот
+    же префикс с одним ключом попадает на тот же кэш-сервер. Температуру и reasoning под
+    конкретную модель согласует ai_router; что модель не принимает, он пропускает.
     """
-    Генерирует ответ на основе истории чата Telegram.
-    Версия без специальной логики для тюнингованных моделей.
+    config = {'timeout_s': DEFAULT_GEMINI_TIMEOUT_S}
+    temperature = parse_temperature(settings.get('temperature'))
+    if temperature is not None:
+        config['temperature'] = temperature
+    thinking = bool(settings.get('enable_thinking', False))
+
+    if providers.provider_for_model(model_name) == 'openai':
+        if thinking:
+            if openai_models.supports_reasoning(model_name):
+                effort = str(settings.get('reasoning_effort') or 'high').lower()
+                config['thinking'] = effort if effort in REASONING_EFFORTS else 'high'
+            else:
+                logging.info(f"Модель '{model_name}' не принимает reasoning - параметр пропущен.")
+        if settings.get('enable_google_search', False):
+            logging.info("Поиск в Google доступен только моделям Gemini - параметр пропущен.")
+        if cache_key:
+            config['cache_key'] = str(cache_key)
+        config['allow_paid'] = bool(settings.get('allow_paid_overage', False))
+        return config
+
+    if model_name.removeprefix('models/').startswith('gemma-4-'):
+        # У Gemma 4 без явного уровня размышления включены всегда.
+        config['thinking'] = thinking
+    elif thinking:
+        if gemini_models.supports_thinking(model_name):
+            config['thinking'] = True
+        else:
+            logging.info(f"Модель '{model_name}' не поддерживает thinking - параметр пропущен.")
+    if settings.get('enable_google_search', False):
+        config['search'] = True
+    return config
+
+
+def estimate_gemini_input(system_prompt, history):
+    """Предварительная оценка TPM; после ответа заменяется prompt_token_count Google."""
+    messages = ai_router.normalize_messages(history)
+    return ai_router.request.estimate_gemini_input(messages, system_prompt)
+
+
+def _write_request_log(model_name, provider, system_prompt, history, params):
+    try:
+        with open(GENERATION_LOG_FILE, 'w', encoding='utf-8') as log_f:
+            shown = {k: v for k, v in params.items() if k != 'stop_event'}
+            log_f.write(f"Model: {model_name}\nProvider: {provider}\nParams: {shown}\n")
+            if system_prompt:
+                log_f.write("=" * 30 + " SYSTEM INSTRUCTION " + "=" * 30 + f"\n{system_prompt}\n")
+            log_f.write("=" * 30 + " CONTENTS " + "=" * 30 + "\n")
+            for message in history:
+                parts = message.get('parts') or []
+                text = "\n".join(p['text'] for p in parts if p.get('text'))
+                media = "[MEDIA DATA PRESENT]" if any('text' not in p for p in parts) else ""
+                log_f.write(f"--- {str(message.get('role', 'user')).upper()} ---\n{text}\n{media}".strip() + "\n\n")
+    except Exception as log_e:
+        logging.warning(f"Не удалось записать лог: {log_e}")
+
+
+def _log_response(api_error, result, attempts=()):
+    """Дописывает в generation_log.txt, чем закончился запрос: без этого в файле
+    только промпт, и причину пустого ответа (SAFETY, MAX_TOKENS) или полный отчёт
+    Google о квоте не увидеть."""
+    try:
+        with open(GENERATION_LOG_FILE, 'a', encoding='utf-8') as log_f:
+            log_f.write("\n" + "=" * 30 + " RESPONSE " + "=" * 30 + "\n")
+            if api_error:
+                log_f.write(f"ERROR: {api_error}\n")
+                for attempt in attempts:
+                    log_f.write(f"attempt: {attempt.model} [{attempt.kind}] {attempt.message}\n")
+                    if attempt.detail:
+                        log_f.write(f"  detail: {attempt.detail}\n")
+                return
+            usage = result.usage or {}
+            log_f.write(f"model: {result.model} ({result.provider}), key: {result.key_label}\n"
+                        f"finish_reason: {result.finish_reason}\n"
+                        f"usage: {usage}\n"
+                        f"cached_input_tokens: {usage.get('cached_tokens')}\n"
+                        f"text_len: {len(result.text or '')}\n")
+            for note in result.notes:
+                log_f.write(f"note: {note}\n")
+    except Exception as e:
+        logging.debug(f"Не удалось дописать ответ в лог генерации: {e}")
+
+
+def _progress_bridge(progress, model_name):
+    """События ai_router → журнал авто-режима ('request' / 'fallback')."""
+    if not progress:
+        return None
+
+    def handle(event):
+        if event['type'] == 'attempt':
+            emit(progress, 'request', f"{event['text']} Ожидаю ответ.", model=event.get('model', model_name))
+        elif event['type'] in ('skip', 'failure', 'retry'):
+            emit(progress, 'fallback', event['text'], model=event.get('model', model_name))
+    return handle
+
+
+def generate_chat_reply_original(model_name, system_prompt, chat_history, config=None, request_timeout_s=None,
+                                 chain=None, **rotation_options):
+    """Ответ модели на историю чата Telegram.
 
     Args:
-        model_name (str): Имя модели Gemini (e.g., 'gemini-2.0-flash').
-        system_prompt (str | None): Системная инструкция.
-        chat_history (list): Список сообщений из Telegram в формате [{'role': 'user'/'model', 'parts': [{'text': ...}]}].
-        config (types.GenerateContentConfig | None): Конфигурация с доп. параметрами (tools, thinking_config).
+        model_name: модель Gemini или OpenAI; пусто - модель по умолчанию.
+        system_prompt: системная инструкция.
+        chat_history: [{'role': 'user'|'model', 'parts': [{'text': …} | {'image_base64', 'mime_type'} …]}].
+        config: параметры ai_router из build_generation_config (или None).
+        chain: лесенка моделей - её перебирает сам ai_router (generate(chain=…)): ошибка, квота
+            или пустой ответ - следующая модель. Тогда model_name не нужен.
+        rotation_options: try_all_keys_on_error, stop_event, progress.
 
     Returns:
-        tuple: (generated_text: str | None, error_message: str | None)
+        tuple: (generated_text | None, error_message | None)
     """
-
-    global GENERATION_LOG_FILE, gemini_client, BASE_GEMENI_MODEL
-
-    if not gemini_client:
-        logging.error("Клиент Gemini не инициализирован.")
-        return None, "Клиент Gemini не инициализирован."
     if not chat_history:
         logging.warning("История чата пуста. Нечего отправлять модели.")
         return None, "История чата пуста."
+    chain = [model for model in (chain or []) if model]
+    model_name = (chain[0] if chain else model_name) or BASE_GEMENI_MODEL
+    provider = providers.provider_for_model(model_name)
+    target = {'chain': chain} if len(chain) > 1 else {'model': model_name}
+    label = ' → '.join(chain) if len(chain) > 1 else model_name
 
-    if not model_name:
-        model_name = BASE_GEMENI_MODEL
-        logging.info(f"Имя модели не указано, используется по умолчанию: {model_name}")
+    history = list(chat_history)
+    if history[-1].get('role') == 'model':
+        # API не принимает историю, которая заканчивается репликой модели.
+        history.append({"role": "user", "parts": [{"text": "[собеседник молчит]"}]})
 
-    logging.info(f"Используемое имя модели для API: {model_name}")
+    params = dict(config) if isinstance(config, dict) else {}
+    params.pop('provider', None)
+    if 'allow_paid_overage' in params:
+        params['allow_paid'] = bool(params.pop('allow_paid_overage'))
+    if params.pop('strict_free_budget', False):
+        params['strict_budget'] = True
+    if request_timeout_s is not None:
+        params['timeout_s'] = float(request_timeout_s)
+    progress = rotation_options.pop('progress', None)
+    if rotation_options.pop('try_all_keys_on_error', False):
+        params['try_all_keys'] = True
+    if rotation_options.get('stop_event') is not None:
+        params['stop_event'] = rotation_options.pop('stop_event')
 
-    history_for_api = list(chat_history)
-    if history_for_api and history_for_api[-1].get('role') == 'model':
-        logging.info(Fore.CYAN + "Последнее сообщение от 'model'. Добавляем фиктивное сообщение 'user' для запроса к API.")
-        dummy_user_message = {
-            "role": "user",
-            "parts": [{"text": "[собеседник молчит]"}]
-        }
-        history_for_api.append(dummy_user_message)
-    chat_history = history_for_api
-    
-    contents_list = []
+    _write_request_log(label, provider, system_prompt, history, params)
+    logging.info(Fore.MAGENTA + f"Отправка запроса на ГЕНЕРАЦИЮ ответа ({providers.LABELS[provider]}, "
+                                f"модель: {label}) [История: {len(history)}]...")
     try:
-        for msg_data in chat_history:
-            role = msg_data.get('role')
-            parts_data = msg_data.get('parts')
-            if not (role and isinstance(parts_data, list) and parts_data):
-                logging.warning(f"Пропущено некорректное сообщение в истории (нет роли или parts): {msg_data}")
-                continue
+        result = ai_router.generate(**target, messages=history, system=system_prompt or None,
+                                    on_event=_progress_bridge(progress, model_name), **params)
+    except ai_router.RouterError as exc:
+        error = exc.message
+        if (params.get('search') and model_name.removeprefix('models/').startswith('gemini-3')
+                and any(a.kind in ('quota', 'zero_quota') for a in exc.attempts)):
+            error += (' В запросе включён Google Search: для Gemini 3.x он недоступен на бесплатном '
+                      'тарифе API. Если проект бесплатный, выключите «Поиск в Google» в настройках '
+                      'чата и повторите запрос.')
+        _log_response(error, None, exc.attempts)
+        logging.error(Fore.RED + f"Не удалось получить ответ от '{label}': {error}")
+        return None, error
+    except Exception as exc:
+        logging.error(Fore.RED + f"Неожиданная ошибка при вызове модели '{label}': {exc}", exc_info=True)
+        error = f"Ошибка модели '{label}': {exc} (Проверьте логи и generation_log.txt)"
+        _log_response(error, None)
+        return None, error
 
-            api_parts = []
-            for part_item in parts_data:
-                if 'text' in part_item and part_item.get('text'):
-                    api_parts.append(types.Part.from_text(text=part_item['text']))
-                
-                elif 'video_base64' in part_item and 'mime_type' in part_item:
-                    try:
-                        video_data = base64.b64decode(part_item['video_base64'])
-                        api_parts.append(types.Part.from_bytes(
-                            mime_type=part_item['mime_type'], data=video_data
-                        ))
-                        logging.info(Fore.BLUE + "Добавлен Part.from_bytes (ВИДЕО) в запрос к API.")
-                    except Exception as e:
-                        logging.error(f"Ошибка декодирования Base64 для видео: {e}")
-                        api_parts.append(types.Part.from_text(text="[Ошибка: не удалось обработать видео]"))
-
-                elif 'audio_base64' in part_item and part_item['mime_type'] in ["audio/mpeg", "audio/ogg"]:
-                    try:
-                        audio_data = base64.b64decode(part_item['audio_base64'])
-                        api_parts.append(types.Part.from_bytes(
-                            mime_type=part_item['mime_type'], data=audio_data
-                        ))
-                        logging.info(Fore.BLUE + f"Добавлен Part.from_bytes ({part_item['mime_type'].upper()}) в запрос к API.")
-                    except Exception as e:
-                        logging.error(f"Ошибка декодирования Base64 для аудио: {e}")
-                        api_parts.append(types.Part.from_text(text="[Ошибка: не удалось обработать аудио]"))
-
-                elif 'file_base64' in part_item and part_item['mime_type'] == "application/pdf":
-                    try:
-                        file_data = base64.b64decode(part_item['file_base64'])
-                        api_parts.append(types.Part.from_bytes(
-                            mime_type=part_item['mime_type'], data=file_data
-                        ))
-                        logging.info(Fore.BLUE + "Добавлен Part.from_bytes (PDF ФАЙЛ) в запрос к API.")
-                    except Exception as e:
-                        logging.error(f"Ошибка декодирования Base64 для файла: {e}")
-                        api_parts.append(types.Part.from_text(text="[Ошибка: не удалось обработать PDF-файл]"))
-
-                elif 'image_base64' in part_item and 'mime_type' in part_item:
-                    try:
-                        image_data = base64.b64decode(part_item['image_base64'])
-                        api_parts.append(types.Part.from_bytes(
-                            mime_type=part_item['mime_type'], data=image_data
-                        ))
-                        logging.info("Добавлен Part.from_bytes (КАРТИНКА) в запрос к API.")
-                    except Exception as e:
-                        logging.error(f"Ошибка декодирования Base64 для картинки: {e}")
-                        api_parts.append(types.Part.from_text(text="[Ошибка: не удалось обработать изображение]"))
-            
-            if api_parts:
-                contents_list.append(types.Content(role=role, parts=api_parts))
-            else:
-                logging.debug(f"Пропущено сообщение без валидных parts: {msg_data}")
-
-        if not contents_list:
-            logging.error("Не удалось сформировать contents_list из chat_history.")
-            return None, "Ошибка обработки истории чата (пустой результат)."
-    except Exception as e:
-        logging.error(f"Ошибка при преобразовании chat_history в contents_list: {e}", exc_info=True)
-        return None, f"Внутренняя ошибка при обработке истории: {e}"
-
-    api_args = { "model": model_name, "contents": contents_list, }
-    system_instruction_text_to_log = None
-
-    if isinstance(config, types.GenerateContentConfig):
-        generation_config_to_use = config
-        logging.info("Используется переданный объект GenerateContentConfig.")
-    else:
-        generation_config_to_use = types.GenerateContentConfig()
-        if isinstance(config, dict) and config:
-            try:
-                generation_config_to_use.generation_config = types.GenerationConfig(**config)
-                logging.info(f"Параметры генерации из словаря {config} применены.")
-            except Exception as cfg_err:
-                logging.warning(f"Не удалось создать GenerationConfig из словаря: {cfg_err}.")
-        elif isinstance(config, types.GenerationConfig):
-            generation_config_to_use.generation_config = config
-            logging.info("Переданный GenerationConfig был помещен в основной GenerateContentConfig.")
-        else:
-            logging.info("Используется конфигурация генерации по умолчанию.")
-
-    if system_prompt:
-        logging.info(Fore.CYAN + "Системный промпт передается через GenerateContentConfig.")
-        try:
-            generation_config_to_use.system_instruction = [types.Part.from_text(text=system_prompt)]
-            system_instruction_text_to_log = system_prompt
-        except Exception as sys_cfg_err:
-            logging.error(f"Ошибка добавления system_instruction: {sys_cfg_err}", exc_info=True)
-            system_instruction_text_to_log = "[ОШИБКА СОЗДАНИЯ]"
-    else:
-        system_instruction_text_to_log = None
-    
-    should_add_config = generation_config_to_use and (
-        (hasattr(generation_config_to_use, 'generation_config') and generation_config_to_use.generation_config) or
-        (hasattr(generation_config_to_use, 'system_instruction') and generation_config_to_use.system_instruction) or
-        (hasattr(generation_config_to_use, 'tools') and generation_config_to_use.tools) or
-        (hasattr(generation_config_to_use, 'thinking_config') and generation_config_to_use.thinking_config)
-    )
-    if should_add_config:
-        api_args["config"] = generation_config_to_use
-    
-    try:
-        if api_args.get("config"):
-            conf_to_log = api_args.get("config")
-            logging.info(f"[DEBUG-CONFIG] Объект 'config' ПЕРЕДАЕТСЯ в API.")
-            if hasattr(conf_to_log, 'tools'):
-                 logging.info(f"[DEBUG-CONFIG] Tools: {repr(conf_to_log.tools)}")
-            if hasattr(conf_to_log, 'thinking_config'):
-                 logging.info(f"[DEBUG-CONFIG] Thinking Config: {repr(conf_to_log.thinking_config)}")
-            if hasattr(conf_to_log, 'system_instruction') and conf_to_log.system_instruction:
-                 logging.info(f"[DEBUG-CONFIG] System Instruction: Присутствует.")
-        else:
-            logging.info("[DEBUG-CONFIG] Объект 'config' НЕ передается в API.")
-
-        log_prefix = f"ГЕНЕРАЦИЯ ответа (Модель: {model_name}) [История: {len(contents_list)}]"
-        if system_instruction_text_to_log and not system_instruction_text_to_log.startswith("["): log_prefix += " [С system_instruction]"
-        elif system_instruction_text_to_log: log_prefix += f" {system_instruction_text_to_log}"
-        logging.info(Fore.MAGENTA + f"Отправка запроса на {log_prefix}...")
-        try:
-            with open(GENERATION_LOG_FILE, 'w', encoding='utf-8') as log_f:
-                log_f.write(f"Model: {model_name}\nConfig: {repr(api_args.get('config', 'N/A'))}\n")
-                if system_instruction_text_to_log: log_f.write("="*30 + " SYSTEM INSTRUCTION " + "="*30 + f"\n{system_instruction_text_to_log}\n")
-                log_content_to_write = ""
-                if isinstance(contents_list, list):
-                    formatted_log_parts = []
-                    for item in contents_list:
-                        role_prefix = f"--- {item.role.upper()} ---"
-                        text_part = "\n".join([p.text for p in item.parts if hasattr(p, 'text')])
-                        image_part = "[IMAGE DATA PRESENT]" if any(hasattr(p.blob, 'data') for p in item.parts if hasattr(p, 'blob')) else ""
-                        formatted_log_parts.append(f"{role_prefix}\n{text_part}\n{image_part}".strip())
-                    log_content_to_write = "\n\n".join(formatted_log_parts)
-                log_f.write("="*30 + " CONTENTS " + "="*30 + f"\n{log_content_to_write}\n\n--- RAW API ARGS ---\n{repr(api_args)}\n")
-        except Exception as log_e: logging.warning(f"Не удалось записать лог: {log_e}")
-        response = gemini_client.models.generate_content(**api_args)
-        generated_comment = None; reason_empty = "Причина неизвестна"
-        if not response.candidates:
-            if hasattr(response, 'prompt_feedback') and response.prompt_feedback and getattr(response.prompt_feedback,'block_reason', None):
-                block_reason = response.prompt_feedback.block_reason
-                reason_name = getattr(block_reason, 'name', str(block_reason))
-                reason_msg = getattr(response.prompt_feedback, 'block_reason_message', '')
-                reason_empty = f"Заблокировано Gemini: {reason_msg or reason_name}"
-            else: reason_empty = "Ответ не содержит кандидатов."
-        elif response.candidates and response.candidates[0].content and response.candidates[0].content.parts:
-            generated_comment = "".join(part.text for part in response.candidates[0].content.parts if hasattr(part, 'text')).strip()
-            if not generated_comment:
-                reason_empty = "Текст ответа пустой."
-                finish_reason = getattr(response.candidates[0], 'finish_reason', None)
-                if finish_reason: reason_empty += f" Причина завершения: {getattr(finish_reason, 'name', str(finish_reason))}"
-        else:
-            reason_empty = "Структура ответа не содержит текст."
-            finish_reason = getattr(response.candidates[0], 'finish_reason', None)
-            if finish_reason: reason_empty += f" Причина завершения: {getattr(finish_reason, 'name', str(finish_reason))}"
-        if generated_comment is None:
-            error_msg = f"Модель '{model_name}' вернула пустой ответ. {reason_empty}"
-            logging.warning(Fore.YELLOW + error_msg)
-            return None, error_msg
-        logging.info(Fore.GREEN + f"Ответ успешно сгенерирован '{model_name}'.")
-        return generated_comment, None
-    except google_exceptions.GoogleAPIError as e:
-        error_message = f"Ошибка API Google при вызове '{model_name}': {e}"
-        logging.error(Fore.RED + error_message)
-        http_code = getattr(e, 'code', None) or getattr(e, 'resp', {}).get('status')
-        if http_code:
-            try: http_code = int(http_code)
-            except: pass
-            if http_code == 400: error_message += " (400 Bad Request: Проверьте формат данных в generation_log.txt)"
-            elif http_code == 404: error_message += " (404 Not Found: Модель не найдена. Проверьте имя.)"
-            elif http_code == 429: error_message += " (429 Resource Exhausted: Квоты API.)"
-            elif http_code == 500: error_message += " (500 Internal Server Error: Ошибка сервера Gemini.)"
-            elif http_code == 503: error_message += " (503 Service Unavailable: Сервис недоступен.)"
-            elif http_code == 403: error_message += " (403 Forbidden: Ошибка авторизации/доступа.)"
-            else: error_message += f" (HTTP статус: {http_code})"
-        return None, error_message
-    except Exception as e:
-        logging.error(Fore.RED + f"Неожиданная ошибка при вызове модели '{model_name}': {e}", exc_info=True)
-        error_message = str(e)
-        response_obj_during_exception = locals().get('response')
-        if response_obj_during_exception:
-            logging.warning(Fore.YELLOW + f"Объект 'response' во время исключения: {response_obj_during_exception}")
-            try:
-                if (hasattr(response_obj_during_exception, 'prompt_feedback') and
-                    response_obj_during_exception.prompt_feedback is not None and
-                    getattr(response_obj_during_exception.prompt_feedback, 'block_reason', None)):
-                    block_reason = response_obj_during_exception.prompt_feedback.block_reason
-                    reason_name = getattr(block_reason, 'name', str(block_reason))
-                    reason_msg = getattr(response_obj_during_exception.prompt_feedback, 'block_reason_message', '')
-                    error_message = f"Заблокировано Gemini: {reason_msg or reason_name} (перехвачено в Exception)"
-            except Exception as inner_e:
-                logging.warning(Fore.YELLOW + f"Доп. ошибка при проверке prompt_feedback в Exception: {inner_e}")
-        try:
-            if hasattr(e, 'message') and e.message and error_message == str(e):
-                error_message = e.message
-        except Exception as inner_e:
-            logging.warning(Fore.YELLOW + f"Дополнительная ошибка при извлечении e.message: {inner_e}")
-        suffix = " (Проверьте логи и generation_log.txt)"
-
-        if model_name in str(e) or model_name in error_message:
-            if not error_message.endswith(suffix):
-                error_message += suffix
-        return None, f"Ошибка модели '{model_name}': {error_message}"
+    _log_response(None, result)
+    for note in result.notes:
+        logging.info(note)
+    logging.info(Fore.GREEN + f"Ответ успешно сгенерирован '{result.model}' (ключ «{result.key_label}»).")
+    return result.text, None

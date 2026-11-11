@@ -189,7 +189,7 @@ const App = (function () {
 
     /* ---------------------- Прочее ---------------------- */
 
-    /* «40 с», «12 мин», «5 ч 3 мин» — для кулдаунов ключей. */
+    /* «40 с», «12 мин», «5 ч 3 мин» - для кулдаунов ключей. */
     function fmtLeft(seconds) {
         seconds = Math.max(Math.round(seconds || 0), 0);
         if (seconds >= 3600) return Math.floor(seconds / 3600) + ' ч ' + Math.round((seconds % 3600) / 60) + ' мин';
@@ -292,7 +292,7 @@ const KeyManager = (function () {
             list.innerHTML = keys.map(function (item, i) {
                 const cls = 'key-row' + (item.cooling_down ? ' cooling' : '') + (item.enabled ? '' : ' off');
                 const stats = ((item.requests_today !== undefined)
-                    ? '<div class="key-stats">этот инстанс: запросов сегодня: ' + item.requests_today +
+                    ? '<div class="key-stats">все программы: запросов сегодня: ' + item.requests_today +
                       ' · за минуту: ' + item.requests_last_minute +
                       ' · токенов сегодня: ' + fmtTokens(item.tokens_today || 0) +
                       (item.last_error ? ' · последняя ошибка: ' + escapeAttr(item.last_error) : '') + '</div>'
@@ -379,7 +379,7 @@ const KeyManager = (function () {
         setStatus(data);
     }
 
-    /* Реальное потребление организации OpenAI за сегодня — из usage/costs API. */
+    /* Реальное потребление организации OpenAI за сегодня - из usage/costs API. */
     function renderUsage(data) {
         const box = document.getElementById('openai-usage');
         if (!box) return;
@@ -398,7 +398,7 @@ const KeyManager = (function () {
             ? '<div class="key-stats">отчёт организации' +
               (data.synced_ago_s !== null && data.synced_ago_s !== undefined ? ' (синк ' + App.fmtLeft(data.synced_ago_s) + ' назад)' : '') +
               ' + вызовы после него · общий счёт для всех проектов на этой машине</div>'
-            : '<div class="key-stats warn">только локальные вызовы — Admin-ключ не задан или отчёт недоступен</div>';
+            : '<div class="key-stats warn">только локальные вызовы - Admin-ключ не задан или отчёт недоступен</div>';
 
         const rows = (data.models || []).map(function (m) {
             const tier = m.service_tier ? (m.free ? ' · бесплатно' : ' · ' + escapeAttr(m.service_tier))
@@ -416,7 +416,7 @@ const KeyManager = (function () {
               (data.cost_lines || []).slice(0, 4).map(function (c) {
                   return ' · ' + escapeAttr(c.line_item) + ' $' + Number(c.usd).toFixed(4);
               }).join('') + '</div>'
-            : '<div class="key-stats">списано сегодня: $0 — всё в бесплатном лимите</div>';
+            : '<div class="key-stats">списано сегодня: $0 - всё в бесплатном лимите</div>';
 
         box.innerHTML =
             '<div class="key-stats">сброс через ' + App.fmtLeft(data.reset_in_s) + ' (00:00 UTC)</div>' +
@@ -431,7 +431,7 @@ const KeyManager = (function () {
         const btn = document.getElementById('openai-usage-refresh');
         const box = document.getElementById('openai-usage');
         const typed = adminKeyValue();
-        // Новый ключ (не маска) — сначала сохраняем, иначе сервер его не увидит.
+        // Новый ключ (не маска) - сначала сохраняем, иначе сервер его не увидит.
         if (typed && typed.indexOf('…') === -1) await save();
         if (btn) btn.disabled = true;
         if (box) box.innerHTML = '<div class="key-stats">запрашиваю отчёт OpenAI…</div>';
@@ -529,7 +529,7 @@ const KeyManager = (function () {
                 return {
                     id: k.id,
                     label: (k.label || '').trim(),
-                    // Значение с многоточием — маска, сервер подставит сохранённый ключ.
+                    // Значение с многоточием - маска, сервер подставит сохранённый ключ.
                     key: (k.key || '').trim(),
                     enabled: !!k.enabled,
                     provider: k.provider || 'gemini'
@@ -538,7 +538,7 @@ const KeyManager = (function () {
 
         const body = { keys: payload };
         const admin = adminKeyValue();
-        if (admin !== null) body.openai_admin_key = admin;   // '' убирает ключ, маска — без изменений
+        if (admin !== null) body.openai_admin_key = admin;   // '' убирает ключ, маска - без изменений
 
         const data = await App.postJSON('/api/keys/save', body);
         if (!data) return;

@@ -29,25 +29,33 @@
                 <div class="field tone-memory">
                     <label for="memory_prompt">Память</label>
                     <textarea name="memory_prompt" id="memory_prompt" rows="7">{{ active_character_data.memory_prompt }}</textarea>
+                    {# Память на момент открытия формы: сервер по ней понимает, что правили руками,
+                       и не затирает записи, которые бот добавил, пока форма была открыта. #}
+                    <textarea name="memory_prompt_base" id="memory_prompt_base" hidden>{{ active_character_data.memory_prompt }}</textarea>
                     <div class="field-hint">Пополняется автоматически, но можно править руками.</div>
                 </div>
 
-                <div class="field">
-                    <label for="memory_model_name">Модель для памяти</label>
-                    <select name="memory_model_name" id="memory_model_name">
-                        <option value="" {{ 'selected' if not active_character_data.get('memory_model_name') else '' }}>Автоматически: по провайдеру модели чата</option>
-                        {% set saved_memory_model = active_character_data.get('memory_model_name', '') %}
-                        {% if saved_memory_model and saved_memory_model not in model_options|map(attribute='id')|list %}
-                        <option value="{{ saved_memory_model }}" selected>{{ saved_memory_model }} (сохранена ранее)</option>
-                        {% endif %}
+                <div class="field" id="memory-chain-editor">
+                    <div class="section-title">Модели для памяти</div>
+                    {% set legacy_memory_model = active_character_data.get('memory_model_name') %}
+                    {% set saved_memory_chain = active_character_data.get('memory_model_chain') or ((([legacy_memory_model] + default_memory_chain) | unique | list) if legacy_memory_model else []) %}
+                    <textarea name="memory_model_chain" id="memory_model_chain" hidden>{{ saved_memory_chain | join('\n') }}</textarea>
+                    <div id="memory-chain-rows" data-default-chain="{{ default_memory_chain | join(',') }}"></div>
+                    <datalist id="memory-model-catalog">
                         {% for model in model_options %}
-                        <option value="{{ model.id }}" {{ 'selected' if model.id == saved_memory_model else '' }}>{{ model.provider|upper }} · {{ model.label }} · {{ model.price }} · {{ ('есть Free Tier' if model.provider == 'gemini' else 'бесплатная') if model.free_tier else ('платная' if model.free_tier is sameas false else 'тариф неизвестен') }}{% if model.get('access_note') %} · {{ model.access_note }}{% endif %}</option>
+                        <option value="{{ model.id }}" label="{{ model.label }} · {{ model.price }}{% if model.free_tier %} · бесплатная{% endif %}"></option>
                         {% endfor %}
-                    </select>
-                    <div class="field-hint">Для ручной записи и автопамяти. Пусто — GPT-5 mini или Gemini 2.5 Flash-Lite, в зависимости от модели чата.</div>
-                    <div class="field-hint">Доступ новых проектов к Gemini 2.5 ограничен Google.
-                        Если модель памяти недоступна, выберите Gemini 3.1 Flash-Lite или 3.5 Flash-Lite;
-                        реальные квоты каждого проекта смотрите в AI Studio.</div>
+                    </datalist>
+                    <div class="btn-row">
+                        <button type="button" class="btn btn-sm" id="memory-chain-add">Добавить модель</button>
+                        <button type="button" class="btn btn-sm" id="memory-chain-preset">Схема по умолчанию</button>
+                    </div>
+                    <div class="field-hint">Для ручной записи, автопамяти и контекста лички в кластере.
+                        Модели пробуются по порядку: если одна упёрлась в квоту или ошиблась, берётся следующая.
+                        Пусто - схема по умолчанию: {{ default_memory_chain | join(' → ') }}.</div>
+                    <div class="field-hint">Бесплатные GPT делят дневной пул на группу: gpt-5.4, 5.2, 5.1, 5, 4.1, 4o, o1, o3 -
+                        250 тыс. токенов в день на всех вместе с чатом; mini и nano - 2,5 млн. Когда пул группы кончился,
+                        память переходит к следующей модели и в платные токены не уходит.</div>
                 </div>
 
                 <details class="adv">
@@ -62,6 +70,39 @@
                                 стикеров подставляется автоматически, вручную его писать не нужно.
                             </div>
                         </div>
+                        <div class="field tone-system">
+                            <label for="dm_commands_prompt">Команды лички</label>
+                            <textarea name="dm_commands_prompt" id="dm_commands_prompt" rows="2">{{ active_character_data.dm_commands_prompt or '' }}</textarea>
+                            <div class="field-hint">
+                                Добавляется к системным командам только в личной переписке. Описывает
+                                <code>ban_him()</code>.
+                            </div>
+                        </div>
+                        <div class="field tone-system">
+                            <label for="buttons_prompt">Инлайн-кнопки</label>
+                            <textarea name="buttons_prompt" id="buttons_prompt" rows="4">{{ active_character_data.buttons_prompt or '' }}</textarea>
+                            <div class="field-hint">
+                                Добавляется к системным командам, только когда в истории есть сообщение
+                                с кнопками. Описывает <code>press(ID)[номер]</code>.
+                            </div>
+                        </div>
+                        <div class="field tone-system">
+                            <label for="keyboard_prompt">Клавиатура бота</label>
+                            <textarea name="keyboard_prompt" id="keyboard_prompt" rows="4">{{ active_character_data.keyboard_prompt or '' }}</textarea>
+                            <div class="field-hint">
+                                Добавляется к системным командам, только когда бот в личке показывает
+                                клавиатуру под полем ввода. <code>{buttons}</code> заменяется на её кнопки
+                                вида <code>[1] текст</code>. Описывает <code>keyboard_p(номер)</code>.
+                            </div>
+                        </div>
+                        <div class="field tone-system">
+                            <label for="bot_commands_prompt">Команды бота</label>
+                            <textarea name="bot_commands_prompt" id="bot_commands_prompt" rows="3">{{ active_character_data.bot_commands_prompt or '' }}</textarea>
+                            <div class="field-hint">
+                                Добавляется к системным командам в личке с ботом, у которого есть меню
+                                команд. <code>{commands}</code> заменяется на строки <code>/команда - описание</code>.
+                            </div>
+                        </div>
                         <div class="field tone-summary">
                             <label for="memory_update_prompt">Промпт сжатия памяти</label>
                             <textarea name="memory_update_prompt" id="memory_update_prompt" rows="6">{{ active_character_data.memory_update_prompt }}</textarea>
@@ -72,8 +113,32 @@
         </div>
 
         <div class="modal-foot">
+            <button type="button" class="btn btn-danger" id="delete-character" style="margin-right:auto;">Удалить персонажа</button>
             <button type="button" class="btn" data-close-modal="character-modal">Отмена</button>
             <button type="button" class="btn btn-primary" id="save-character">Сохранить</button>
+        </div>
+    </div>
+</div>
+
+<div class="modal" id="copy-character-modal">
+    <div class="modal-box" style="max-width:440px;">
+        <div class="modal-head">
+            <h2>Копия персонажа</h2>
+            <button type="button" class="btn btn-icon" data-close-modal="copy-character-modal" aria-label="Закрыть">✕</button>
+        </div>
+        <div class="modal-body">
+            <div class="field">
+                <label for="copy_character_name">Имя копии</label>
+                <input type="text" id="copy_character_name" value="{{ active_character_data.name }} (копия)">
+            </div>
+            <div class="field-hint">
+                Копируется всё: личность, память, команды, модели памяти, стикеры, картинки,
+                настройки по умолчанию и настройки с контекстом в каждом чате.
+            </div>
+        </div>
+        <div class="modal-foot">
+            <button type="button" class="btn" data-close-modal="copy-character-modal">Отмена</button>
+            <button type="button" class="btn btn-primary" id="copy-character">Скопировать</button>
         </div>
     </div>
 </div>
@@ -91,12 +156,89 @@
                 <input type="text" id="new_character_name" placeholder="Например: Махир">
             </div>
             <div class="field-hint">
-                Персонаж создастся с шаблонными промптами — заполните их после создания.
+                Персонаж создастся с шаблонными промптами - заполните их после создания.
             </div>
         </div>
         <div class="modal-foot">
+            <button type="button" class="btn" id="open-character-draft" style="margin-right:auto;">Создать из чата</button>
             <button type="button" class="btn" data-close-modal="new-character-modal">Отмена</button>
             <button type="button" class="btn btn-primary" id="create-character">Создать</button>
+        </div>
+    </div>
+</div>
+
+<div class="modal" id="character-draft-modal">
+    <div class="modal-box wide">
+        <div class="modal-head">
+            <h2>Создать персонажа из чата</h2>
+            <button type="button" class="btn btn-icon" data-close-modal="character-draft-modal" aria-label="Закрыть">✕</button>
+        </div>
+        <div class="modal-body">
+            <div class="field-hint">
+                Нейросеть прочитает историю этого чата и предложит имя, личность, контекст,
+                память, задержки, опечатки, лексикон и стикеры. После создания - проверьте
+                и доработайте.
+            </div>
+            <div class="field">
+                <label for="draft_target_hint">Кого копировать (необязательно)</label>
+                <input type="text" id="draft_target_hint" placeholder="@username или имя">
+                <div class="field-hint">Пусто - копирует вас (владельца аккаунта). Впишите чей-то @username или имя - будет копировать того.</div>
+            </div>
+            <div class="field">
+                <label for="draft_model">Модель</label>
+                <select id="draft_model"></select>
+            </div>
+            <div class="field-row">
+                <div class="field">
+                    <label for="draft_context_messages">Сообщений из чата</label>
+                    <input type="number" id="draft_context_messages" min="20" max="5000" step="20">
+                    <div class="field-hint">По умолчанию много - модель лучше ловит манеру.</div>
+                </div>
+                <div class="field">
+                    <label for="draft_stickers_mode">Стикеры</label>
+                    <select id="draft_stickers_mode">
+                        <option value="packs">Только наборы</option>
+                        <option value="all">Все стикеры с codename</option>
+                    </select>
+                </div>
+            </div>
+            <div class="field">
+                <label>Загружать медиа в промпт</label>
+                <label class="checkbox">
+                    <input type="checkbox" id="draft_include_audio"> Аудио (голосовые, музыка)
+                </label>
+                <label class="checkbox">
+                    <input type="checkbox" id="draft_include_photo"> Фото
+                </label>
+                <label class="checkbox">
+                    <input type="checkbox" id="draft_include_video"> Видео
+                </label>
+                <div class="field-hint">
+                    Аудио чаще всего того стоит - сильный сигнал манеры речи.
+                    Фото - по случаю. Видео редко: много токенов.
+                </div>
+            </div>
+            <details class="adv">
+                <summary>Промпт для модели</summary>
+                <div>
+                    <div class="field">
+                        <textarea id="draft_prompt" rows="14"></textarea>
+                        <div class="field-hint">
+                            Это весь текст, который уходит модели. Плейсхолдеры подставляются
+                            автоматически: <code>{target}</code> - фраза о том, кого копировать
+                            (владелец аккаунта или участник из поля выше); <code>{chat_name}</code> -
+                            название чата; <code>{chat_messages}</code> - переписка в формате
+                            <code>[ты]</code>/<code>[собеседник]</code>; <code>{stickers}</code> -
+                            список codename доступных наборов стикеров.
+                            Их можно переставлять или удалять - на обработку ответа это не влияет.
+                        </div>
+                    </div>
+                </div>
+            </details>
+        </div>
+        <div class="modal-foot">
+            <button type="button" class="btn" data-close-modal="character-draft-modal">Отмена</button>
+            <button type="button" class="btn btn-primary" id="draft-character">Создать черновик</button>
         </div>
     </div>
 </div>

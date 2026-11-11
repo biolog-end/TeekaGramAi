@@ -45,8 +45,14 @@ class AutoChatState:
     next_check_at: float = 0.0
     cooldown_checked: bool = False
     latest_role: str | None = None
+    latest_marker: object = None
+    # Пустой чат: один раз просим модель открыть разговор. Флаг не даёт повторить
+    # попытку в бесконечном цикле, если отправка первого сообщения сорвалась.
+    initial_start_attempted: bool = False
     memory_anchor: object = None
     memory_snapshot: list | None = None
+    # После ошибки всей цепочки памяти следующая попытка не раньше этого времени (monotonic).
+    memory_retry_at: float = 0.0
     turn_in_progress: bool = False
     incoming_serial: int = 0
     pending_incoming_serial: int = 0
@@ -101,12 +107,49 @@ class AutoChatState:
                               else now + max(0.5, float(interval)))
         self.latest_role = 'model'
 
+    def complete_turn(self, decision, outcome, settings, now_fn=_time.monotonic):
+        """Подводит итог хода, который вернул generate_auto_turn.
+
+        Неудачная отправка тоже считается обработанным ходом: иначе флаг
+        входящего остаётся, и каждая проверка снова запускает генерацию.
+        """
+        if outcome in SEND_ATTEMPTED and decision.trigger == 'pending_incoming':
+            self.resolve_pending(decision.pending_serial)
+        if outcome == 'sent':
+            self.mark_sent(settings, now_fn=now_fn)
+        elif outcome in SEND_ATTEMPTED:
+            interval = settings.get(
+                'auto_mode_check_interval', DEFAULT_CHAT_SETTINGS['auto_mode_check_interval'])
+            self.next_check_at = (0.0 if self.pending_incoming()
+                                  else now_fn() + max(0.5, float(interval)))
+
+
+# Исходы generate_auto_turn, после которых входящее считается обработанным.
+SEND_ATTEMPTED = ('sent', 'failed', 'forbidden')
+
 
 @dataclass(frozen=True)
 class AutoChatDecision:
-    trigger: str  # incoming | pending_incoming | timeout | start_dm
+    trigger: str  # incoming | pending_incoming | timeout | start_dm | start_conversation
     marker: object = None
     pending_serial: int = 0
+
+
+@dataclass
+class AutoTarget:
+    """Чат, который авто-режим проверяет на этом обороте, и правила хода в нём."""
+
+    chat_id: int
+    state: AutoChatState
+    settings: dict
+    character_id: str
+    character: dict
+    allow_timeout: bool = True
+    block_until_due: bool = True
+    forced_trigger: str | None = None
+    # Дополнительные аргументы generate_auto_turn: prompt_modifier,
+    # response_parser, enable_standard_memory, activity_chat_id.
+    turn_kwargs: dict = field(default_factory=dict)
 
 
 def _latest_regular(history):
@@ -167,11 +210,16 @@ def check_auto_chat(chat_id, settings, state, stop_event, progress, bridge,
         return None, error
     if not history and not forced_trigger:
         state.latest_role = None
+        state.latest_marker = None
+        if allow_timeout and not state.initial_start_attempted:
+            state.initial_start_attempted = True
+            return AutoChatDecision('start_conversation'), None
         return None, None
 
     latest = _latest_regular(history)
     marker = _marker(latest)
     state.latest_role = latest.get('role') if latest else None
+    state.latest_marker = marker
 
     if forced_trigger:
         return AutoChatDecision(forced_trigger, marker), None
@@ -208,6 +256,7 @@ def check_auto_chat(chat_id, settings, state, stop_event, progress, bridge,
             return None, None
         latest_after = _latest_regular(after or [])
         state.latest_role = latest_after.get('role') if latest_after else None
+        state.latest_marker = _marker(latest_after)
         return AutoChatDecision('pending_incoming', pending_marker,
                                 pending_serial=pending_serial), None
 
@@ -241,6 +290,7 @@ def check_auto_chat(chat_id, settings, state, stop_event, progress, bridge,
         latest_after = _latest_regular(after)
         marker_after = _marker(latest_after)
         state.latest_role = latest_after.get('role')
+        state.latest_marker = marker_after
         if state.latest_role == 'user' and marker_after == marker:
             return AutoChatDecision('incoming', marker), None
 

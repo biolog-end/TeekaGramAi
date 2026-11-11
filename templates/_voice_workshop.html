@@ -1,0 +1,119 @@
+{# Мастерская голосов: свои голоса ai_router (по описанию, клоны) и библиотека Google.
+   Они звучат только в голосовых сообщениях: Live в звонках знает лишь 30 базовых голосов.
+   Выбранный голос попадает в поле voice_message_voice модалки настроек. #}
+<div class="modal" id="voice-workshop-modal">
+    <div class="modal-box wide">
+        <div class="modal-head">
+            <h2>Мастерская голосов</h2>
+            <button type="button" class="btn btn-icon" data-close-modal="voice-workshop-modal" aria-label="Закрыть">✕</button>
+        </div>
+
+        <div class="modal-body">
+            <div class="tabs" role="tablist">
+                <button type="button" class="tab active" data-tab="vw-mine">Мои голоса</button>
+                <button type="button" class="tab" data-tab="vw-design">По описанию</button>
+                <button type="button" class="tab" data-tab="vw-clone">Клон по записи</button>
+                <button type="button" class="tab" data-tab="vw-library">Библиотека Google</button>
+            </div>
+
+            <div class="tab-panel active" id="vw-mine">
+                <div class="field-hint">Свои голоса общие для всех программ на ai_router и живут в проекте Google того ключа, которым созданы. Голосовые таким голосом идут только через этот ключ: около 10 в день на модель 3.8, дальше лестница уходит на 3.1 с похожим базовым голосом.</div>
+                <div id="vw-mine-list" class="vw-list"></div>
+                <div class="btn-row">
+                    <button type="button" class="btn btn-sm" id="vw-sync">Подтянуть из Google</button>
+                    <span class="field-hint">Найдёт голоса, созданные в AI Studio или другой программой.</span>
+                </div>
+            </div>
+
+            <div class="tab-panel" id="vw-design">
+                <div class="field">
+                    <label for="vw-description">Описание голоса</label>
+                    <textarea id="vw-description" rows="4"
+                              placeholder="Хрипловатый мужчина лет семидесяти, тёплый и неторопливый, говорит с добродушной усмешкой."></textarea>
+                    <div class="field-hint">Только то, что не меняется: пол, возраст, тембр, хрипотца или звонкость, темп, акцент. Настроение сюда не пиши, его задаёт каждое голосовое.</div>
+                    <div class="btn-row">
+                        <button type="button" class="btn btn-sm" id="vw-draft">Описание по персонажу</button>
+                        <span class="field-hint" id="vw-draft-status">Черновик по личности персонажа пишет модель улучшения голосовых.</span>
+                    </div>
+                </div>
+                <div class="field-row">
+                    <div class="field">
+                        <label for="vw-name">Имя</label>
+                        <input type="text" id="vw-name" placeholder="для себя">
+                    </div>
+                    <div class="field">
+                        <label for="vw-gender">Пол</label>
+                        <select id="vw-gender">
+                            <option value="">не указывать</option>
+                            <option value="female">женский</option>
+                            <option value="male">мужской</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="vw-language">Язык</label>
+                        <input type="text" id="vw-language" value="ru-RU">
+                    </div>
+                </div>
+                <div class="btn-row">
+                    <button type="button" class="btn btn-primary" id="vw-create">Создать голос</button>
+                    <span class="field-hint">Тратит 1 запрос TTS 3.8 Flash. Проба зазвучит сразу.</span>
+                </div>
+            </div>
+
+            <div class="tab-panel" id="vw-clone">
+                <div class="field-hint">Google клонирует голос только на платном тарифе (Paid Quota Tier 1 и выше): с бесплатного ключа придёт ошибка 403. Клонировать можно только свой голос или голос человека, который сам записал согласие.</div>
+                <div class="field">
+                    <label for="vw-source">Запись речи, 10-30 секунд</label>
+                    <input type="file" id="vw-source" accept="audio/*">
+                    <div class="field-hint">Чистая естественная речь одного взрослого человека. Формат любой, в WAV переведём сами.</div>
+                </div>
+                <div class="field">
+                    <label for="vw-consent">Запись фразы согласия</label>
+                    <input type="file" id="vw-consent" accept="audio/*">
+                    <div class="field-hint">Тот же человек и тот же микрофон, слово в слово: «{{ voice_consent_phrase }}»</div>
+                </div>
+                <div class="field">
+                    <label for="vw-clone-name">Имя</label>
+                    <input type="text" id="vw-clone-name" placeholder="для себя">
+                </div>
+                <div class="btn-row">
+                    <button type="button" class="btn btn-primary" id="vw-clone-btn">Клонировать</button>
+                </div>
+            </div>
+
+            <div class="tab-panel" id="vw-library">
+                <div class="field-hint">Около 2000 готовых голосов Google с характером и акцентом. Русских среди них нет, но по-русски говорит любой; голос из другой страны может нести свой акцент. Проба библиотечного голоса тратит 1 запрос TTS, потом берётся из кэша.</div>
+                <div class="field-row">
+                    <div class="field"><input type="search" id="vw-lib-search" placeholder="Поиск: narrator, comedian, warm"></div>
+                    <div class="field">
+                        <select id="vw-lib-gender">
+                            <option value="">любой пол</option>
+                            <option value="female">женский</option>
+                            <option value="male">мужской</option>
+                            <option value="neutral">нейтральный</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <select id="vw-lib-pitch">
+                            <option value="">любая высота</option>
+                            <option value="low">низкий</option>
+                            <option value="medium">средний</option>
+                            <option value="high">высокий</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <select id="vw-lib-language"><option value="">любой язык</option></select>
+                    </div>
+                </div>
+                <div class="field-hint" id="vw-lib-count"></div>
+                <div id="vw-lib-list" class="vw-list"></div>
+            </div>
+
+            <audio id="vw-audio" hidden></audio>
+        </div>
+
+        <div class="modal-foot">
+            <button type="button" class="btn" data-close-modal="voice-workshop-modal">Закрыть</button>
+        </div>
+    </div>
+</div>

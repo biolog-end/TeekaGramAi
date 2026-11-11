@@ -1,63 +1,157 @@
-<div id="sticker-manager-modal" class="sticker-manager-modal">
-    <div class="sticker-manager-content">
-        <div class="sticker-manager-header">
-            <h3>Управление стикерами</h3>
-            <button type="button" id="close-sticker-manager-btn" class="close-btn">&times;</button>
+{# Стикеры: белый список активного персонажа + карантин с превью и ревью. #}
+<div class="modal" id="sticker-modal">
+    <div class="modal-box wide">
+        <div class="modal-head">
+            <h2>Стикеры</h2>
+            <button type="button" class="btn btn-icon" data-close-modal="sticker-modal" aria-label="Закрыть">✕</button>
         </div>
-        <p class="settings-description">
-            Включите наборы или отдельные стикеры, которые сможет использовать <strong>активный персонаж</strong>.
-        </p>
-        <form action="{{ url_for('update_sticker_status', chat_id=chat_id) }}" method="post" id="sticker-form">
-            <div class="sticker-manager-body">
-                {% if structured_sticker_sets %}
-                    {% for sticker_set in structured_sticker_sets %}
-                        <details class="sticker-set-group">
-                            <summary class="sticker-set-summary">
-                                <label class="checkbox-label set-master-label">
-                                    <input type="checkbox" class="set-master-checkbox">
-                                    <span>{{ sticker_set.set_name }}</span>
+
+        <div class="modal-body">
+            <div class="tabs" role="tablist">
+                <button type="button" class="tab active" data-tab="tab-stickers-active">Активные</button>
+                <button type="button" class="tab" data-tab="tab-stickers-quarantine">
+                    Карантин <span class="tab-count" id="quarantine-count">0</span>
+                </button>
+                <button type="button" class="tab" data-tab="tab-stickers-generate">AI-описание</button>
+            </div>
+
+            {# ---------- Активные ---------- #}
+            <div class="tab-panel active" id="tab-stickers-active">
+                <div class="field">
+                    <input type="search" id="sticker-filter" placeholder="Поиск по имени или описанию">
+                    <div class="field-hint">Отмеченные попадут в промпт как <code>sticker(имя)</code>.</div>
+                </div>
+
+                <form id="sticker-form">
+                    {% if structured_sticker_sets %}
+                        {% for sticker_set in structured_sticker_sets %}
+                            <div class="sticker-set" data-set="{{ sticker_set.set_name|lower }}">
+                                <label class="sticker-set-head">
+                                    <input type="checkbox" class="set-master">
+                                    <span class="set-name">{{ sticker_set.set_name }}</span>
+                                    <span class="set-count">{{ sticker_set.stickers|length }} шт.</span>
                                 </label>
-                            </summary>
-
-                            {% if sticker_set.description %}
-                            <div class="sticker-set-description">
-                                {{ sticker_set.description }}
-                            </div>
-                            {% endif %}
-                            
-                            <div class="sticker-set-list">
-                                {% for sticker in sticker_set.stickers %}
-                                    <div class="sticker-item-row">
-                                        <label class="checkbox-label">
-                                            <input type="checkbox" name="sticker_enabled" class="sticker-checkbox" value="{{ sticker.codename }}"
-                                                {{ 'checked' if active_character_data and sticker.codename in active_character_data.enabled_sticker_packs }}>
-                                            <span>{{ sticker.codename.replace(sticker_set.set_name + '_', '') }}</span>
+                                <div class="sticker-items">
+                                    {% for sticker in sticker_set.stickers %}
+                                        <label class="sticker-item"
+                                               data-search="{{ (sticker.codename ~ ' ' ~ (sticker.description or ''))|lower }}">
+                                            <input type="checkbox" name="sticker_enabled" class="sticker-cb"
+                                                   value="{{ sticker.codename }}"
+                                                   {{ 'checked' if active_character_data and sticker.codename in active_character_data.enabled_sticker_packs }}>
+                                            {% if sticker.sticker_id %}<img class="sticker-thumb" src="/sticker/{{ sticker.sticker_id }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}
+                                            <span style="min-width:0;">
+                                                <span class="code">{{ sticker.codename.replace(sticker_set.set_name + '_', '') }}</span>
+                                                {% if sticker.quarantined_count %}
+                                                    <span class="q-mark" title="В карантине: модель получает этот стикер только текстом, без картинки">текстом</span>
+                                                {% endif %}
+                                                {% if sticker.description %}
+                                                    <span class="desc" style="display:block;">{{ sticker.description }}</span>
+                                                {% endif %}
+                                            </span>
                                         </label>
-                                        {% if sticker.description %}
-                                        <small class="sticker-description" title="{{ sticker.description }}">{{ sticker.description }}</small>
-                                        {% endif %}
-                                    </div>
-                                {% else %}
-                                    <small><i>(В этом наборе нет одиночных стикеров, он служит только для группировки)</i></small>
-                                {% endfor %}
+                                    {% else %}
+                                        <span class="field-hint">В наборе нет отдельных стикеров.</span>
+                                    {% endfor %}
+                                </div>
                             </div>
-                        </details>
-                    {% endfor %}
-                {% else %}
-                     <p>Наборы стикеров не найдены.</p>
-                {% endif %}
+                        {% endfor %}
+                    {% else %}
+                        <div class="empty">
+                            Стикеры не найдены. Соберите вручную через <code>sticker_collector_addon.py</code>
+                            или на вкладке «AI-описание» - модель сама выловит их из чата.
+                        </div>
+                    {% endif %}
+                </form>
             </div>
-            <div class="sticker-manager-footer">
-                <div class="footer-actions-left">
-                    <button type="button" id="enable-all-stickers-btn" class="button-utility">Включить все</button>
-                    <button type="button" id="disable-all-stickers-btn" class="button-utility">Выключить все</button>
-                </div>
 
-                <div class="footer-actions-right">
-                    <button type="button" id="copy-sticker-prompt-btn" data-sticker-prompt="{{ sticker_prompt_text_for_js }}">Скопировать промпт</button>
-                    <button type="submit">Сохранить статусы</button>
+            {# ---------- Карантин ---------- #}
+            <div class="tab-panel" id="tab-stickers-quarantine">
+                <p class="field-hint" style="margin-top:0;">
+                    Сюда попадают стикеры, на которые модель ответила отказом. Она получает их только
+                    строкой <code>sticker(id=…)</code>, без картинки. «Освободить» - снова показывать картинкой.
+                    «Описать» - дать имя и описание: модель поймёт стикер по тексту и сможет его отправлять.
+                    «Игнор» - убрать из этого списка, оставив текстом.
+                </p>
+                <div class="quarantine-grid" id="quarantine-grid">
+                    <div class="empty">Загрузка…</div>
                 </div>
             </div>
-        </form>
+
+            {# ---------- AI-описание ---------- #}
+            <div class="tab-panel" id="tab-stickers-generate">
+                <p class="field-hint" style="margin-top:0;">
+                    Модель посмотрит на безымянные стикеры из последних сообщений чата и предложит им
+                    кодовые имена и описания. Они появятся в «Активных» - включите нужные галочкой.
+                    Стикеры из карантина модель картинками не получит: их описывайте руками.
+                </p>
+                <div class="grid-2">
+                    <div class="field">
+                        <label for="describe-limit">Сколько последних сообщений просмотреть</label>
+                        <input type="number" id="describe-limit" value="100" min="1" max="500">
+                    </div>
+                </div>
+                <div class="field">
+                    <label for="describe-system-prompt">Системный текст оценщика</label>
+                    <textarea id="describe-system-prompt" rows="12">{{ sticker_describer_prompt }}</textarea>
+                    <div class="field-hint">Этот текст отправляется оценщику вместе с полным каталогом паков,
+                        всеми примерами <code>menhera_chan</code>, девятью случайными примерами из остальных
+                        стикеров и новыми медиа с их реальными ID, названием Telegram-пака и emoji.</div>
+                </div>
+                <div class="field">
+                    <label>Эталонные стикеры в следующем запросе</label>
+                    <div class="field-hint">Это не текстовые названия: каждое показанное медиа уйдёт модели
+                        отдельным сообщением, а следом - его codename, описание и реальные ID.</div>
+                    {% if sticker_reference_examples %}
+                        <div class="sticker-reference-grid" id="describe-reference-grid">
+                            {% for example in sticker_reference_examples %}
+                                <div class="sticker-reference-card" data-sticker-id="{{ example.id }}">
+                                    <img src="/sticker/{{ example.id }}" alt="{{ example.codename }}"
+                                         loading="lazy" onerror="this.classList.add('missing')">
+                                    <div class="sticker-reference-code">{{ example.codename }}</div>
+                                    <div class="sticker-reference-meta">пак: {{ example.pack_name }}</div>
+                                    <div class="sticker-reference-meta">Telegram: {{ example.set_title or 'название неизвестно' }}{% if example.set_short_name %} (@{{ example.set_short_name }}){% endif %}</div>
+                                    <div class="sticker-reference-meta">emoji: {{ example.emoji or 'неизвестно' }}</div>
+                                    <div class="sticker-reference-meta">sticker_id: {{ example.id }}</div>
+                                    <div class="sticker-reference-meta">set_id: {{ example.set_id or 'неизвестен' }}</div>
+                                    {% if example.description %}
+                                        <div class="sticker-reference-desc">{{ example.description }}</div>
+                                    {% endif %}
+                                </div>
+                            {% endfor %}
+                        </div>
+                    {% else %}
+                        <div class="empty" id="describe-reference-grid">В базе пока нет подходящих эталонов.</div>
+                    {% endif %}
+                </div>
+                <div class="btn-row">
+                    <button type="button" class="btn btn-primary" id="describe-find">Найти стикеры</button>
+                    <button type="button" class="btn" id="describe-prompt-save">Сохранить текст</button>
+                    <button type="button" class="btn" id="describe-prompt-reset">Сбросить по умолчанию</button>
+                </div>
+                <div class="field-hint" id="describe-status" style="margin-top:10px;"></div>
+                <div class="field sticker-ai-stage" id="describe-candidates-section" hidden>
+                    <label>Найденные стикеры</label>
+                    <div class="field-hint">Это именно те медиа и метаданные, которые будут переданы оценщику.</div>
+                    <div class="sticker-reference-grid" id="describe-candidates-grid"></div>
+                    <div class="btn-row" style="margin-top:10px;">
+                        <button type="button" class="btn btn-primary" id="describe-run" hidden>Отправить нейросети</button>
+                    </div>
+                </div>
+                <div class="field sticker-ai-stage" id="describe-result-section" hidden>
+                    <label>Добавлено после ответа нейросети</label>
+                    <div id="describe-result-packs"></div>
+                    <div class="sticker-reference-grid" id="describe-result-grid"></div>
+                </div>
+            </div>
+        </div>
+
+        <div class="modal-foot">
+            <button type="button" class="btn btn-sm" id="stickers-all" style="margin-right:auto;">Включить все</button>
+            <button type="button" class="btn btn-sm" id="stickers-none">Выключить все</button>
+            <button type="button" class="btn btn-sm" id="stickers-copy-prompt"
+                    title="Скопировать текст, который уходит модели: список включённых стикеров и подсказка команды">Скопировать промпт</button>
+            <button type="button" class="btn" data-close-modal="sticker-modal">Отмена</button>
+            <button type="button" class="btn btn-primary" id="save-stickers">Сохранить активные</button>
+        </div>
     </div>
 </div>

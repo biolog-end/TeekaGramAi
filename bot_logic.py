@@ -13,6 +13,11 @@ import auto_activity
 import key_pool
 import providers
 import model_fallbacks
+import voice_messages
+import neuro_timer
+import bot_commands
+import bot_menu
+import inline_buttons
 from settings_manager import DEFAULT_CHAT_SETTINGS, get_chat_settings
 from text_utils import (
     parse_time_from_message,
@@ -29,6 +34,7 @@ from telegram_utils import (
     get_chat_info,
     wait_for_chat_send_slot,
     send_telegram_message,
+    send_voice_message,
     send_sticker_by_codename,
     send_sticker_by_id,
     send_image_by_codename,
@@ -38,12 +44,15 @@ from telegram_utils import (
 )
 from gemini_utils import build_generation_config, BASE_GEMENI_MODEL
 from sticker_guard import generate_with_sticker_guard
-from auto_chat_cycle import AutoChatState, check_auto_chat, register_chat, unregister_chat, notify_chat
+from auto_chat_cycle import (AutoChatDecision, AutoChatState, AutoTarget, check_auto_chat,
+                             register_chat, unregister_chat, notify_chat)
 TELAGRAMM_API_ID = os.getenv('TELAGRAMM_API_ID')
 TELAGRAMM_API_HASH = os.getenv('TELAGRAMM_API_HASH')
 
 # Глобальная константа (или можно брать из settings_manager)
 TELEGRAM_MAX_MESSAGE_LENGTH = 4006
+# Пауза после ошибки всей цепочки памяти, чтобы не жечь квоту на каждом ходу.
+MEMORY_RETRY_DELAY_S = 300
 
 def start_telegram_thread(session_name_to_use: str):
     """Запускает поток для Telethon с УКАЗАННЫМ именем сессии."""
@@ -72,6 +81,8 @@ def stop_telegram_thread():
     logging.info("Остановка всех активных потоков авто-режима...")
     import instance_auth
     instance_auth.cancel()
+    import scattered_chatting
+    scattered_chatting.stop()
     with app_state.auto_mode_lock:
         for chat_id, worker_info in list(app_state.auto_mode_workers.items()):
             if worker_info["thread"] and worker_info["thread"].is_alive():
@@ -118,7 +129,7 @@ def stop_telegram_thread():
         logging.info("Поток Telethon не был активен.")
 
 def _bundle_image_tasks(tasks):
-    """В непрерывном блоке текста/картинок подпись и до 9 фото — одна задача."""
+    """В непрерывном блоке текста/картинок подпись и до 9 фото - одна задача."""
     result, pending = [], []
     def flush():
         if not pending: return
@@ -166,6 +177,14 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
 
 
     message_text = strip_system_lines(message_text)
+    message_text, model_actions = bot_commands.extract_actions(message_text, chat_id)
+    message_text = inline_buttons.strip_copied_blocks(message_text)
+    message_text, presses = inline_buttons.extract_presses(message_text)
+    press_tasks = [{'type': 'press', 'message_id': message_id, 'choice': choice}
+                   for message_id, choice in presses]
+    message_text, keyboard_choices = bot_menu.extract_presses(chat_id, message_text)
+    press_tasks += [{'type': 'keyboard', 'choice': choice} for choice in keyboard_choices]
+    inline_buttons.take_changed(chat_id)
     reaction_tasks = []
     if 'react' in message_text: 
         react_pattern_with_id = re.compile(r"react\s*\(\s*(\d+)\s*\)\s*(?:\[([^\]\n]+?)\]|([^\s\w\d,.<>{|}]+))", re.IGNORECASE)
@@ -197,14 +216,15 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
             message_text, flags=re.IGNORECASE).strip()
         message_text = re.sub(r'react\s*\[[^\]\n]+?\]', '', message_text, flags=re.IGNORECASE).strip()
 
-    if not message_text.strip() and not reaction_tasks:
+    if not message_text.strip() and not reaction_tasks and not press_tasks \
+            and not model_actions['ban'] and not model_actions['writes']:
         logging.warning(f"В send_generated_reply для чата {chat_id} не осталось ни текста, ни задач на реакцию. Отправка отменена.")
         return True, "Empty message and no reaction tasks."
 
 
     # Принимаем и старое `sticker(codename)`, и новое `sticker(id=NNN[, codename=…])`
-    # — с двумя формами через опциональный префикс id=. Плюс image(codename) для картинок
-    # из data/images/. Обе команды парсятся одной регуляркой — иначе порядок «текст-стикер-
+    # - с двумя формами через опциональный префикс id=. Плюс image(codename) для картинок
+    # из data/images/. Обе команды парсятся одной регуляркой - иначе порядок «текст-стикер-
     # картинка» пришлось бы восстанавливать двумя проходами.
     sticker_pattern = (r"(?:(sticker)|(image))\s*\(\s*"
                        r"(?:id\s*=\s*([^)]*)|([\w\d_-]+))\s*\)"
@@ -213,11 +233,25 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
 
     tasks_to_send = []
     tasks_to_send.extend(reaction_tasks)
+    tasks_to_send.extend(press_tasks)
     
     if message_text.strip():
-        initial_parts = [p.strip() for p in split_outside_reply(message_text, split_separator) if p.strip()]
+        initial_parts = []
+        for chunk in split_outside_reply(message_text, split_separator):
+            pieces = voice_messages.split_voice(chunk)
+            for index, (kind, value) in enumerate(pieces):
+                if kind == 'voice':
+                    initial_parts.append({'type': 'voice', 'content': value})
+                elif index + 1 < len(pieces) and pieces[index + 1][0] == 'voice' and not extract_reply(value)[0]:
+                    # Строка из одного answer(…) перед voice(…) - это ответ голосовым.
+                    pieces[index + 1] = ('voice', f'{value}\n{pieces[index + 1][1]}')
+                else:
+                    initial_parts.append(value)
         
         for part in initial_parts:
+            if isinstance(part, dict):
+                tasks_to_send.append(part)
+                continue
             found_stickers = list(re.finditer(sticker_pattern, part, re.IGNORECASE))
             reply_ranges = [(m.start(), m.end()) for m in ANSWER_RE.finditer(part)]
             found_stickers = [m for m in found_stickers if not any(start <= m.start() < end for start, end in reply_ranges)]
@@ -256,7 +290,7 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
                 elif is_sticker:
                     tasks_to_send.append({"type": "sticker", "content": codename})
                 else:
-                    # image(id=…) значения не имеет — только codename.
+                    # image(id=…) значения не имеет - только codename.
                     image_name = codename or ''
                     if image_name:
                         tasks_to_send.append({"type": "image", "content": image_name})
@@ -288,11 +322,14 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
             return False, 'Отправка отменена: авто-режим остановлен.'
         kind = task['type']
         preview = (f"react({task['message_id']})[{task['emoji']}]" if kind == 'reaction'
+                   else f"press({task['message_id']})[{task['choice']}]" if kind == 'press'
+                   else f"keyboard_p({task['choice']})" if kind == 'keyboard'
                    else str(task.get('content', '')))
         if kind == 'images':
             preview = task['content']['caption'] + '\n' + ' '.join(f'image({name})' for name in task['content']['codenames'])
-        kind_label = {'text': 'текст', 'sticker': 'стикер', 'sticker_id': 'стикер по ID',
-                      'image': 'картинка', 'images': 'картинки с подписью', 'reaction': 'реакция'}[kind]
+        kind_label = {'text': 'текст', 'voice': 'голосовое', 'sticker': 'стикер', 'sticker_id': 'стикер по ID',
+                      'image': 'картинка', 'images': 'картинки с подписью', 'reaction': 'реакция',
+                      'press': 'нажатие кнопки', 'keyboard': 'кнопка клавиатуры бота'}[kind]
         auto_activity.emit(progress, 'part', f'Часть {i + 1} из {len(tasks_to_send)}: {kind_label}',
                            text=preview, part=i + 1, total=len(tasks_to_send), kind=kind)
         success = False
@@ -310,6 +347,14 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
                 send_telegram_message(chat_id, task["content"], settings=settings_to_use, progress=progress),
                 timeout=timeout
             )
+
+        elif task["type"] == "voice":
+            logging.info(f"Отправка голосового в чат {chat_id}: \"{task['content'][:50]}...\"")
+            success, error_message = run_in_telegram_loop(
+                send_voice_message(chat_id, task["content"], settings=settings_to_use, progress=progress),
+                timeout=voice_messages.bridge_timeout(task["content"], settings_to_use, max_send_duration(settings_to_use)))
+            if success and error_message:
+                logging.warning(f"Голосовое в чат {chat_id}: {error_message}")
 
         elif task["type"] == "sticker":
             logging.info(f"Отправка стикера '{task['content']}' в чат {chat_id}.")
@@ -343,6 +388,27 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
             )
             if success and error_message:
                 logging.warning(f"Задача отправки реакции '{task['emoji']}' пропущена: {error_message}")
+            elif not success:
+                # Реакция - необязательное дополнение. Её ошибка не должна
+                # отменять текст: иначе ответ генерируется заново и снова не уходит.
+                logging.warning(f"Реакция '{task['emoji']}' не поставлена, продолжаю отправку: {error_message}")
+                success, error_message = True, f'Реакция пропущена: {error_message}'
+
+        elif task["type"] == "press":
+            logging.info(f"Нажатие кнопки [{task['choice']}] в сообщении {task['message_id']} чата {chat_id}.")
+            success, error_message = run_in_telegram_loop(
+                inline_buttons.press_button(chat_id, task["message_id"], task["choice"]))
+            if not success:
+                # Как и реакция, нажатие не должно отменять текст ответа.
+                logging.warning(f"Кнопка не нажата, продолжаю отправку: {error_message}")
+                success, error_message = True, f'Кнопка не нажата: {error_message}'
+
+        elif task["type"] == "keyboard":
+            logging.info(f"Нажатие кнопки клавиатуры бота [{task['choice']}] в чате {chat_id}.")
+            success, error_message = run_in_telegram_loop(bot_menu.press(chat_id, task["choice"]))
+            if not success:
+                logging.warning(f"Кнопка клавиатуры не нажата, продолжаю отправку: {error_message}")
+                success, error_message = True, f'Кнопка клавиатуры не нажата: {error_message}'
 
 
         auto_activity.emit(progress, 'part_done' if success else 'error',
@@ -378,10 +444,59 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
                 else:
                     time.sleep(delay)
 
+    if all_success and (model_actions['ban'] or model_actions['writes']):
+        _apply_model_actions(chat_id, settings_to_use, model_actions, progress)
+
     return all_success, first_error_message
 
-def _history_anchor(history):
-    for message in history:
+
+def _apply_model_actions(chat_id, settings, actions, progress):
+    """Исполняет ban_him() / write_person() после отправки текста.
+
+    Ошибки записываются в журнал активности и в лог, но не возвращаются наружу:
+    сам ответ уже ушёл, а эти действия - побочный эффект.
+    """
+    character_id = settings.get('active_character_id')
+    if actions['ban']:
+        peer_info, _ = run_in_telegram_loop(get_chat_info(chat_id))
+        peer_name = (peer_info or {}).get('name', str(chat_id))
+        auto_activity.emit(progress, 'ban',
+                           f'Блокирую собеседника {peer_name} по команде ban_him().')
+        success, error = run_in_telegram_loop(bot_commands.block_peer(chat_id))
+        if not success:
+            auto_activity.emit(progress, 'error',
+                               f'Не удалось заблокировать: {error}', level='error')
+        else:
+            if character_id and settings.get('enable_auto_memory', True):
+                bot_commands.log_ban_to_memory(character_id, peer_name)
+            bot_commands.stop_auto_mode_for(chat_id)
+            auto_activity.emit(progress, 'ban_done',
+                               f'{peer_name} заблокирован. Авто-режим чата остановлен.')
+
+    import cluster_chatting
+    for target in actions['writes']:
+        error = cluster_chatting.request_write(chat_id, target)
+        if error:
+            auto_activity.emit(progress, 'error', f'write_person({target}): {error}',
+                               level='error')
+        else:
+            auto_activity.emit(progress, 'write_person',
+                               f'write_person({target}): авто-режим этого чата уходит в личку.')
+
+_WRITE_FORBIDDEN_MARKERS = (
+    'no permission to write', 'has blocked the bot', "can't write in this chat",
+    'chat_write_forbidden', 'user_banned_in_channel', 'channel_private',
+)
+
+
+def is_write_forbidden(error):
+    """Ошибка, которая не исчезнет при повторе: писать в этот чат нельзя."""
+    text = str(error or '').casefold()
+    return any(marker in text for marker in _WRITE_FORBIDDEN_MARKERS)
+
+
+def _history_anchor(history, newest=False):
+    for message in (reversed(history) if newest else history):
         if message.get('outside_context'):
             continue
         if message.get('message_id'):
@@ -392,6 +507,10 @@ def _history_anchor(history):
     return None
 
 
+def _history_newest_anchor(history):
+    return _history_anchor(history, newest=True)
+
+
 def _anchor_visible(history, anchor):
     if isinstance(anchor, int):
         return any(message.get('message_id') == anchor
@@ -399,6 +518,39 @@ def _anchor_visible(history, anchor):
     return any(part.get('text') == anchor
                for message in history if not message.get('outside_context')
                for part in message.get('parts', []) if 'text' in part)
+
+
+def _auto_memory_step(state, history, character_id, character_data, chat_name, chat_id, model,
+                      settings, progress):
+    """Автопамять: сжимает прошлое окно истории, когда его якорь уходит из выборки."""
+    if not state.memory_anchor:
+        state.memory_anchor = _history_anchor(history)
+        state.memory_snapshot = history
+    elif not _anchor_visible(history, state.memory_anchor):
+        if time.monotonic() >= state.memory_retry_at:
+            memory_chain = character_utils.memory_model_chain(character_data)
+            progress('memory', f'Обновляю память персонажа: {" → ".join(memory_chain)}',
+                     model=memory_chain[0] if memory_chain else None)
+            snapshot = state.memory_snapshot or history
+            _, memory_error = character_utils.update_character_memory(
+                character_id=character_id, chat_name=chat_name, is_group=chat_id < 0,
+                chat_history=snapshot, model_name=model,
+                allow_paid_overage=bool(settings.get('allow_paid_overage')))
+            if memory_error:
+                # Не повторяем на каждом ходу: каждая попытка тратит квоту всей цепочки.
+                state.memory_retry_at = time.monotonic() + MEMORY_RETRY_DELAY_S
+                progress('error', f'Ошибка обновления памяти: {memory_error}. '
+                         f'Повтор не раньше чем через {MEMORY_RETRY_DELAY_S // 60} мин.', level='error')
+            else:
+                # Следующее воспоминание - когда из окна уйдёт последнее уже сохранённое
+                # сообщение, а не самое старое: иначе окна почти целиком повторяются.
+                newest = _history_newest_anchor(snapshot)
+                state.memory_anchor = newest if _anchor_visible(history, newest) else _history_anchor(history)
+                state.memory_snapshot = history
+                state.memory_retry_at = 0.0
+                progress('memory_done', 'Память персонажа обновлена.')
+    else:
+        state.memory_snapshot = history
 
 
 def _move_pending_user_to_end(history, marker=None):
@@ -421,8 +573,13 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
                        response_parser=None, enable_standard_memory=True,
                        activity_chat_id=None, acknowledge=True,
                        bridge=None, get_history_fn=None, get_info_fn=None,
-                       send_fn=None):
-    """Общая генерация/отправка одного хода обычного и кластерного авто-режима."""
+                       send_fn=None, system_event=None, button_turns=0):
+    """Общая генерация/отправка одного хода обычного и кластерного авто-режима.
+
+    system_event - задание для разового хода (отложенная отправка, прощание):
+    добавляется в конец истории системным событием от собеседника.
+    button_turns - сколько ходов подряд уже вызвано правкой сообщения с кнопками.
+    """
     bridge = bridge or run_in_telegram_loop
     get_history_fn = get_history_fn or get_formatted_history
     get_info_fn = get_info_fn or get_chat_info
@@ -436,7 +593,9 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
     limit = settings.get('num_messages_to_fetch', DEFAULT_CHAT_SETTINGS['num_messages_to_fetch'])
     history, error = bridge(get_history_fn(
         chat_id, limit=limit, settings=settings, acknowledge=acknowledge))
-    if error or (not history and decision.trigger != 'start_dm'):
+    empty_start_triggers = ('start_dm', 'start_conversation')
+    if error or (not history and decision.trigger not in empty_start_triggers
+                 and not system_event):
         progress('error', f'Не удалось загрузить историю: {error or "история пуста"}',
                  level='error')
         return 'retry', None
@@ -463,7 +622,10 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
         chat_context_prompt=settings.get('chat_context_prompt'),
         stickers_as_images=bool(settings.get('stickers_as_images')),
         reply_include_quote=bool(settings.get('reply_include_quote')),
-        reply_include_name=bool(settings.get('reply_include_name')))
+        reply_include_name=bool(settings.get('reply_include_name')),
+        inline_buttons=any(message.get('has_buttons') for message in history or []),
+        bot_keyboard=bot_menu.buttons_text(chat_id),
+        bot_commands=bot_menu.commands_text(chat_id))
     if prompt_modifier:
         prompt, modifier_error = prompt_modifier(prompt, history, chat_info)
         if modifier_error:
@@ -474,24 +636,8 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
             'auto_mode_no_reply_suffix', DEFAULT_CHAT_SETTINGS['auto_mode_no_reply_suffix'])
 
     if enable_standard_memory and settings.get('enable_auto_memory', True):
-        if not state.memory_anchor:
-            state.memory_anchor = _history_anchor(history)
-            state.memory_snapshot = history
-        elif not _anchor_visible(history, state.memory_anchor):
-            memory_model = character_data.get('memory_model_name') or providers.memory_model_for(model)
-            progress('memory', f'Обновляю память персонажа: {memory_model}', model=memory_model)
-            _, memory_error = character_utils.update_character_memory(
-                character_id=character_id, chat_name=chat_name, is_group=chat_id < 0,
-                chat_history=state.memory_snapshot or history, model_name=model,
-                allow_paid_overage=bool(settings.get('allow_paid_overage')))
-            if memory_error:
-                progress('error', f'Ошибка обновления памяти: {memory_error}', level='error')
-            else:
-                state.memory_anchor = _history_anchor(history)
-                state.memory_snapshot = history
-                progress('memory_done', 'Память персонажа обновлена.')
-        else:
-            state.memory_snapshot = history
+        _auto_memory_step(state, history, character_id, character_data, chat_name, chat_id, model,
+                          settings, progress)
 
     request_history = history
     if decision.trigger == 'pending_incoming':
@@ -501,6 +647,19 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
         request_history.append({
             'role': 'user',
             'parts': [{'text': '[Системное событие: начни личный разговор первым прямо сейчас.]'}],
+        })
+    elif decision.trigger == 'start_conversation':
+        # Пустая история: даём модели видимый повод написать первым.
+        request_history = list(history) if history else []
+        request_history.append({
+            'role': 'user',
+            'parts': [{'text': '[Вы ещё не общались с этим человеком. Напиши первое сообщение.]'}],
+        })
+    if system_event:
+        request_history = list(request_history or [])
+        request_history.append({
+            'role': 'user',
+            'parts': [{'text': f'[Системное событие: {system_event}]'}],
         })
 
     generated, generation_error, used_model = model_fallbacks.generate(
@@ -527,87 +686,343 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
     if not text and action is None:
         progress('error', 'Модель не вернула текст для отправки.', level='error')
         return 'retry', None
+
+    # Нейро-таймер: модель сама ставит время отправки `[YYYY-MM-DD HH:MM:SS]`.
+    # system_event (отложенная отправка, прощание) идёт мимо: у него своё время.
+    if text and settings.get('neuro_timer_enabled') and not system_event:
+        target_dt = neuro_timer.parse_target_time(generated)
+        if target_dt is not None:
+            timer_outcome = neuro_timer.wait_for_target(
+                state, stop_event, target_dt, settings, progress)
+            if timer_outcome == 'stopped':
+                progress('stopped', 'Авто-режим остановлен во время ожидания нейро-таймера.')
+                return 'stopped', None
+            if timer_outcome == 'obsolete':
+                events.publish('generation', {'state': 'done', 'source': 'auto'},
+                               chat_id=activity_chat_id)
+                return 'obsolete', None
+
     if text:
         events.publish('generation', {'state': 'sending', 'source': 'auto'},
                        chat_id=activity_chat_id)
         success, send_error = send_fn(chat_id, text, settings=settings,
                                       progress=progress, stop_event=stop_event)
         if not success:
+            events.publish('generation', {'state': 'error', 'message': send_error,
+                                          'source': 'auto'}, chat_id=activity_chat_id)
+            if stop_event.is_set():
+                progress('stopped', 'Авто-режим остановлен во время отправки.')
+                return 'stopped', None
+            if is_write_forbidden(send_error):
+                progress('error', f'Аккаунт не может писать в {chat_name}: нет прав или '
+                         f'аккаунт не участник чата.', level='error')
+                return 'forbidden', None
             progress('error', f'Отправка прервана: {send_error}', level='error')
-            return 'retry', None
+            return 'failed', None
     events.publish('generation', {'state': 'done', 'source': 'auto'},
                    chat_id=activity_chat_id)
+
+    # Бот отредактировал сообщение после нашего нажатия: правку авто-режим сам
+    # не заметит, поэтому модель получает ещё один ход.
+    changed = inline_buttons.take_changed(chat_id) if text else []
+    if changed and not stop_event.is_set():
+        if button_turns >= inline_buttons.BUTTON_TURNS_MAX:
+            progress('idle', f'Сообщение с кнопками снова изменилось, но лимит '
+                     f'{inline_buttons.BUTTON_TURNS_MAX} ходов подряд исчерпан.')
+        else:
+            progress('buttons', 'Сообщение с кнопками изменилось после нажатия - делаю ещё ход.')
+            nested, nested_action = generate_auto_turn(
+                chat_id, settings, character_id, character_data, state,
+                AutoChatDecision('buttons'), stop_event, progress,
+                prompt_modifier=prompt_modifier, response_parser=response_parser,
+                enable_standard_memory=enable_standard_memory,
+                activity_chat_id=activity_chat_id, acknowledge=acknowledge, bridge=bridge,
+                get_history_fn=get_history_fn, get_info_fn=get_info_fn, send_fn=send_fn,
+                system_event=inline_buttons.changed_event_text(changed),
+                button_turns=button_turns + 1)
+            if nested in ('stopped', 'forbidden'):
+                return nested, action
+            return 'sent', action if action is not None else nested_action
     progress('idle', 'Обработка ответа завершена. Ожидаю сообщения собеседника.')
     return 'sent', action
 
 
-def auto_mode_worker(chat_id: int, stop_event: threading.Event):
-    """Обычный авто-режим на едином с кластером цикле управления чатом."""
-    worker_name = f'AutoMode-{chat_id}'
-    logging.info('[%s] Поток запущен.', worker_name)
-    progress = lambda phase, message, **details: auto_activity.record(
-        chat_id, phase, message, **details)
-    state = AutoChatState(last_own_sent_at=time.monotonic())
-    register_chat(chat_id, state)
-    with app_state.auto_mode_lock:
-        state.memory_anchor = app_state.auto_mode_workers.get(chat_id, {}).get('memory_window_anchor')
+class SingleChatController:
+    """Один чат без веток: разовый ход без работающего авто-режима.
 
-    while not stop_event.is_set():
-        settings = get_chat_settings(chat_id)
+    Работающий авто-режим использует cluster_chatting.BranchController с теми же
+    методами. Контроллер меняет только выбор чата и реакцию на итог хода, а
+    проверка истории, паузы, генерация и отправка остаются общими.
+    """
+
+    def __init__(self, chat_id):
+        self.chat_id = chat_id
+        self.worker_name = f'AutoMode-{chat_id}'
+        self.stopped_message = 'Авто-режим выключен.'
+        self.progress = lambda phase, message, **details: auto_activity.record(
+            chat_id, phase, message, **details)
+        self.bridge = run_in_telegram_loop
+        self.get_history = get_formatted_history
+        self.get_info = get_chat_info
+        self.wait_slot = wait_for_chat_send_slot
+        self.now = lambda: time.monotonic()
+        self.root_state = AutoChatState(last_own_sent_at=self.now())
+
+    def start(self, stop_event):
+        register_chat(self.chat_id, self.root_state)
+        return True
+
+    def root_target(self, stop_event):
+        """Ход в самом чате с текущими настройками; None, если персонажа нет."""
+        settings = get_chat_settings(self.chat_id)
         character_id = settings.get('active_character_id')
         character = character_utils.get_character(character_id) if character_id else None
         if not character:
-            progress('error', 'Персонаж не выбран или не найден. Повторная проверка через 60 секунд.',
-                     duration_s=60, level='error')
+            self.progress('error', 'Персонаж не выбран или не найден.', level='error')
+            return None
+        return AutoTarget(self.chat_id, self.root_state, settings, character_id, character)
+
+    def select(self, stop_event):
+        """Возвращает AutoTarget, None (повторить оборот) или False (остановиться)."""
+        target = self.root_target(stop_event)
+        if target is None:
+            self.progress('idle', 'Повторная проверка персонажа через 60 секунд.', duration_s=60)
             stop_event.wait(60)
-            continue
+            return None
+        with app_state.auto_mode_lock:
+            status = app_state.auto_mode_workers.get(self.chat_id, {}).get('status', 'inactive')
+        if status != 'active':
+            return False
+        return target
+
+    def on_check_error(self, target, error, stop_event):
+        self.progress('error', f'Не удалось проверить сообщения: {error}',
+                      duration_s=30, level='error')
+        stop_event.wait(30)
+
+    def after_idle(self, target, stop_event):
+        pass
+
+    def after_turn(self, target, decision, outcome, action, stop_event):
+        """False останавливает авто-режим."""
+        if outcome == 'forbidden':
+            self.stopped_message = FORBIDDEN_STOP_MESSAGE
+            return False
+        return True
+
+    def close(self):
+        unregister_chat(self.chat_id, self.root_state)
+
+
+FORBIDDEN_STOP_MESSAGE = ('Авто-режим остановлен: аккаунт не может писать в этот чат. '
+                          'Проверьте, что он состоит в чате и ему разрешено отправлять сообщения.')
+
+# Разовые ходы по заданию: отложенное сообщение ('scheduled') и прощание
+# перед выключением авто-режима ('leave'). Работающий авто-режим выполняет их
+# между своими обычными ходами, поэтому начатый ответ сначала дописывается.
+SPECIAL_TURN_ATTEMPTS = 3
+SPECIAL_TURN_LABELS = {'scheduled': 'отложенное сообщение', 'leave': 'прощание'}
+
+
+def queue_special_turn(chat_id, kind, instruction, on_done=None):
+    """Ставит разовый ход в очередь работающего авто-режима чата.
+
+    on_done(outcome) вызывается из потока авто-режима после хода. Если режим
+    завершится раньше, outcome будет 'not_run'. False - режим не работает.
+    """
+    request = {'kind': kind, 'instruction': instruction, 'on_done': on_done}
+    with app_state.auto_mode_lock:
+        info = app_state.auto_mode_workers.get(chat_id)
+        thread = (info or {}).get('thread')
+        wake = (info or {}).get('wake')
+        if not info or info.get('status') != 'active' or not wake \
+                or not (thread and thread.is_alive()):
+            return False
+        info.setdefault('special_turns', []).append(request)
+    wake()
+    return True
+
+
+def _take_special_turn(chat_id):
+    with app_state.auto_mode_lock:
+        queued = app_state.auto_mode_workers.get(chat_id, {}).get('special_turns')
+        return queued.pop(0) if queued else None
+
+
+def _report_special(request, outcome):
+    callback = request.get('on_done')
+    if callback:
         try:
+            callback(outcome)
+        except Exception:
+            logging.exception('Ошибка обработчика разового хода')
+
+
+def _special_turn(controller, request, stop_event):
+    """Один ход по заданию в корневом чате контроллера.
+
+    Возвращает (outcome, action, target, decision). Ошибки модели и кулдауна
+    повторяются несколько раз, потом ход считается неудачным ('failed').
+    """
+    kind = request['kind']
+    decision = AutoChatDecision(kind)
+    label = SPECIAL_TURN_LABELS.get(kind, 'сообщение по заданию')
+    outcome, action, target = 'failed', None, None
+    for _attempt in range(SPECIAL_TURN_ATTEMPTS):
+        if stop_event.is_set():
+            outcome = 'stopped'
+            break
+        target = controller.root_target(stop_event)
+        if target is None:
+            outcome = 'failed'
+            break
+        controller.progress('special_turn', f'Пишу {label}.')
+        slot, error = controller.bridge(controller.wait_slot(
+            target.chat_id, stop_event=stop_event, progress=controller.progress,
+            force_refresh=True))
+        if stop_event.is_set():
+            outcome = 'stopped'
+            break
+        if error or not slot or not slot.get('ready'):
+            controller.progress('error', f'Не удалось дождаться кулдауна чата: {error}',
+                                duration_s=10, level='error')
+            outcome = 'retry'
+            stop_event.wait(10)
+            continue
+        target.state.begin_turn()
+        try:
+            outcome, action = generate_auto_turn(
+                target.chat_id, target.settings, target.character_id, target.character,
+                target.state, decision, stop_event, controller.progress,
+                bridge=controller.bridge, get_history_fn=controller.get_history,
+                get_info_fn=controller.get_info,
+                **dict(target.turn_kwargs, system_event=request['instruction']))
+            target.state.complete_turn(decision, outcome, target.settings,
+                                       now_fn=controller.now)
+        finally:
+            target.state.finish_turn()
+        if outcome != 'retry':
+            break
+    if outcome == 'retry':
+        outcome = 'failed'
+    _report_special(request, outcome)
+    return outcome, action, target, decision
+
+
+def run_special_turn(chat_id, kind, instruction, stop_event=None):
+    """Разовый ход без работающего авто-режима: те же генерация и отправка."""
+    controller = SingleChatController(chat_id)
+    outcome, _, _, _ = _special_turn(
+        controller, {'kind': kind, 'instruction': instruction},
+        stop_event or threading.Event())
+    return outcome
+
+
+def auto_mode_worker(chat_id: int, stop_event: threading.Event, controller=None):
+    """Единый авто-режим для обычного чата и кластера.
+
+    controller выбирает чат на каждом обороте и добавляет свои правила к ходу.
+    Без него - BranchController: один чат плюс лички, открытые write_person().
+    """
+    if controller is None:
+        from cluster_chatting import BranchController
+        controller = BranchController(
+            chat_id, bridge=run_in_telegram_loop, get_history=get_formatted_history,
+            get_info=get_chat_info, wait_slot=wait_for_chat_send_slot,
+            load_settings=get_chat_settings, now=lambda: time.monotonic())
+    logging.info('[%s] Поток запущен.', controller.worker_name)
+    try:
+        if controller.start(stop_event):
             with app_state.auto_mode_lock:
-                status = app_state.auto_mode_workers.get(chat_id, {}).get('status', 'inactive')
-            if status != 'active':
+                info = app_state.auto_mode_workers.get(chat_id, {})
+                controller.root_state.memory_anchor = info.get('memory_window_anchor')
+                if chat_id in app_state.auto_mode_workers:
+                    # force_check, а не только wake_event: событие не потеряется,
+                    # даже если проверка чата сбросит его перед ожиданием.
+                    info['wake'] = controller.root_state.force_check
+            _run_auto_loop(chat_id, controller, stop_event)
+    finally:
+        with app_state.auto_mode_lock:
+            info = app_state.auto_mode_workers.get(chat_id, {})
+            info.pop('wake', None)
+            leftover = info.pop('special_turns', None) or []
+        for request in leftover:
+            _report_special(request, 'not_run')
+        try:
+            controller.close()
+        except Exception:
+            logging.exception('[%s] Ошибка при завершении авто-режима', controller.worker_name)
+        logging.info('[%s] Поток завершает работу.', controller.worker_name)
+        with app_state.auto_mode_lock:
+            if chat_id in app_state.auto_mode_workers \
+                    and app_state.auto_mode_workers[chat_id].get('status') != 'stopping':
+                app_state.auto_mode_workers[chat_id]['status'] = 'inactive'
+        events.publish('auto_mode', {'status': 'inactive'}, chat_id=chat_id)
+        controller.progress('stopped', controller.stopped_message)
+
+
+def _run_auto_loop(chat_id, controller, stop_event):
+    progress = controller.progress
+    while not stop_event.is_set():
+        try:
+            request = _take_special_turn(chat_id)
+            if request:
+                outcome, action, target, decision = _special_turn(controller, request,
+                                                                  stop_event)
+                if outcome == 'stopped':
+                    break
+                if request['kind'] == 'leave':
+                    controller.stopped_message = (
+                        'Авто-режим выключен после прощания.' if outcome == 'sent' else
+                        'Авто-режим выключен: прощальное сообщение отправить не удалось.')
+                    break
+                if target is not None and controller.after_turn(
+                        target, decision, outcome, action, stop_event) is False:
+                    break
+                continue
+            target = controller.select(stop_event)
+            if target is False:
                 break
+            if target is None:
+                continue
             decision, error = check_auto_chat(
-                chat_id, settings, state, stop_event, progress, run_in_telegram_loop,
-                get_formatted_history, wait_for_chat_send_slot,
-                now_fn=lambda: time.monotonic())
+                target.chat_id, target.settings, target.state, stop_event, progress,
+                controller.bridge, controller.get_history, controller.wait_slot,
+                allow_timeout=target.allow_timeout, acknowledge=True,
+                block_until_due=target.block_until_due,
+                forced_trigger=target.forced_trigger, now_fn=controller.now)
             if error == 'stopped':
                 break
             if error:
-                progress('error', f'Не удалось проверить сообщения: {error}',
-                         duration_s=30, level='error')
-                stop_event.wait(30)
+                controller.on_check_error(target, error, stop_event)
                 continue
             if not decision:
+                controller.after_idle(target, stop_event)
                 continue
-            state.begin_turn()
+            target.state.begin_turn()
             try:
-                outcome, _ = generate_auto_turn(
-                    chat_id, settings, character_id, character, state, decision,
-                    stop_event, progress)
-                if outcome == 'sent':
-                    if decision.trigger == 'pending_incoming':
-                        state.resolve_pending(decision.pending_serial)
-                    state.mark_sent(settings, now_fn=lambda: time.monotonic())
+                outcome, action = generate_auto_turn(
+                    target.chat_id, target.settings, target.character_id, target.character,
+                    target.state, decision, stop_event, progress,
+                    bridge=controller.bridge, get_history_fn=controller.get_history,
+                    get_info_fn=controller.get_info, **target.turn_kwargs)
+                target.state.complete_turn(decision, outcome, target.settings,
+                                           now_fn=controller.now)
             finally:
                 # Держим флаг до mark_sent: входящее в самом конце отправки
                 # должно пережить назначение следующего обычного интервала.
-                state.finish_turn()
+                target.state.finish_turn()
             if outcome == 'stopped':
                 break
-            with app_state.auto_mode_lock:
-                if chat_id in app_state.auto_mode_workers:
-                    app_state.auto_mode_workers[chat_id]['memory_window_anchor'] = state.memory_anchor
+            if target.state is controller.root_state:
+                with app_state.auto_mode_lock:
+                    if chat_id in app_state.auto_mode_workers:
+                        app_state.auto_mode_workers[chat_id]['memory_window_anchor'] = \
+                            target.state.memory_anchor
+            if controller.after_turn(target, decision, outcome, action, stop_event) is False:
+                break
         except Exception as exc:
-            logging.exception('[%s] Неперехваченная ошибка: %s', worker_name, exc)
+            logging.exception('[%s] Неперехваченная ошибка: %s', controller.worker_name, exc)
             progress('error', f'Ошибка авто-режима: {exc}. Повтор через 60 секунд.',
                      duration_s=60, level='error')
             stop_event.wait(60)
-
-    unregister_chat(chat_id, state)
-    logging.info('[%s] Поток завершает работу.', worker_name)
-    with app_state.auto_mode_lock:
-        if chat_id in app_state.auto_mode_workers \
-                and app_state.auto_mode_workers[chat_id].get('status') != 'stopping':
-            app_state.auto_mode_workers[chat_id]['status'] = 'inactive'
-    events.publish('auto_mode', {'status': 'inactive'}, chat_id=chat_id)
-    progress('stopped', 'Авто-режим выключен.')

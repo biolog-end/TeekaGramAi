@@ -1,88 +1,135 @@
 {% extends "base.html" %}
 
-{% block title %}Выбор чата{% endblock %}
+{% block title %}Выбор чата - TeekaGramAi{% endblock %}
+
+{% block topbar %}
+<div class="topbar-title">
+    <strong>Выбор чата</strong>
+    <span>Инстанс #{{ instance_number }}</span>
+</div>
+{% endblock %}
+
+{% block topbar_actions %}
+<button type="button" class="btn btn-sm" id="open-keys">Ключи API</button>
+{% endblock %}
 
 {% block content %}
-<div class="content-card"> 
-    <h1>Выберите чат для взаимодействия</h1>
+{% from '_avatar.html' import avatar %}
 
-    {% if error %}
-        
-    {% endif %}
-
-    {% if chats %}
-        <form action="{{ url_for('select_chat') }}" method="post">
-            <div class="form-group">
-                <label for="chat_id">Доступные чаты:</label> 
-                <select name="chat_id" id="chat_id" required>
-                    <option value="" disabled selected>-- Выберите чат --</option>
-                    {% for chat in chats %}
-                        <option value="{{ chat.id }}">{{ chat.name }} (ID: {{ chat.id }})</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <button type="submit">Перейти в чат</button> 
-        </form>
-    {% else %}
-         {% if not error %} 
-        <p>Чаты не найдены. Убедитесь, что в вашем аккаунте Telegram есть диалоги.</p>
-        <p><small>Возможно, требуется войти в аккаунт Telegram через консоль при первом запуске.</small></p>
+<div class="card">
+    <div class="card-head">
+        <h2>Чаты <span class="count">{{ chats|length }}</span></h2>
+        <input type="search" id="chat-filter" placeholder="Поиск" aria-label="Поиск по чатам">
+    </div>
+    <div class="card-body card-body-flush">
+        {% if error %}
+            <div class="alert alert-error">Не удалось получить список чатов: {{ error }}</div>
         {% endif %}
-    {% endif %}
-</div> 
-<div class="content-card">
-    <h2>Глобальные настройки</h2>
-    <form action="{{ url_for('save_global_settings_route') }}" method="post" id="global-settings-form">
-        <h4>Очистка кэша медиафайлов</h4>
-        <p class="settings-description" style="font-size: 0.9em; text-align: left; padding-bottom: 10px; margin-bottom: 15px; border-bottom: none;">
-            Здесь настраивается автоматическое удаление старых медиафайлов (фото, видео, аудио), которые были скачаны для обработки нейросетью.
-        </p>
 
-        <div class="form-group">
-            <label class="checkbox-label">
-                <input type="checkbox" name="media_cleanup_enabled" id="media_cleanup_enabled" value="true" {% if global_settings.get('media_cleanup_enabled', True) %}checked{% endif %}>
-                Включить автоматическое удаление медиа из кэша
-            </label>
-        </div>
-
-        <div id="cleanup-days-container">
-            <div class="form-group">
-                <label for="media_cleanup_days">Удалять медиа старше <span id="cleanup-days-value">{{ global_settings.get('media_cleanup_days', 7) }}</span> дней</label>
-                <input type="range" name="media_cleanup_days" id="media_cleanup_days" min="1" max="60" value="{{ global_settings.get('media_cleanup_days', 7) }}" style="width: 100%;">
+        {% if chats %}
+            <div class="chat-list" id="chat-list">
+                {% for chat in chats %}
+                    <a class="chat-item" href="{{ url_for('chat_page', chat_id=chat.id) }}"
+                       data-name="{{ chat.name|lower }}" data-group="{{ 1 if chat.is_group else 0 }}">
+                        {{ avatar(chat.id, chat.name, chat.photo_id) }}
+                        <span class="chat-main">
+                            <span class="chat-name">{{ chat.name }}</span>
+                            <span class="chat-preview">{{ chat.preview or ('ID ' ~ chat.id) }}</span>
+                        </span>
+                        <span class="chat-side">
+                            <span class="chat-time">{{ chat.date_label }}</span>
+                            {% if chat.unread %}<span class="chat-unread">{{ chat.unread if chat.unread < 1000 else '999+' }}</span>{% endif %}
+                        </span>
+                    </a>
+                {% endfor %}
             </div>
-        </div>
-
-        <button type="submit">Сохранить глобальные настройки</button>
-    </form>
+        {% elif not error %}
+            <div class="empty">Чаты не найдены. Убедитесь, что в аккаунте Telegram есть диалоги.</div>
+        {% endif %}
+    </div>
 </div>
 
+<section class="controls">
+    <div class="controls-grid">
+        <div class="col">
+            <h3 class="col-title">Ключи Gemini</h3>
+            <div id="keys-summary" class="field-hint">
+                {% if key_status.total %}
+                    Добавлено: {{ key_status.total }}, доступно сейчас: {{ key_status.available }}.
+                {% else %}
+                    Ключи не добавлены - генерация работать не будет.
+                {% endif %}
+            </div>
+            <div class="btn-row">
+                <button type="button" class="btn btn-sm btn-primary" id="open-keys-2">Управление ключами</button>
+            </div>
+        </div>
+
+        <div class="col">
+            <h3 class="col-title">Кэш медиа</h3>
+            <form id="global-settings-form">
+                <label class="switch">
+                    <input type="checkbox" name="media_cleanup_enabled" id="media_cleanup_enabled"
+                           {% if global_settings.get('media_cleanup_enabled', True) %}checked{% endif %}>
+                    <span class="track"></span>
+                    <span>Удалять скачанные фото, видео и аудио старше
+                        <strong id="cleanup-days-value">{{ global_settings.get('media_cleanup_days', 7) }}</strong> дн.</span>
+                </label>
+                <div class="range-row" id="cleanup-days-field">
+                    <input type="range" name="media_cleanup_days" id="media_cleanup_days"
+                           min="1" max="60" value="{{ global_settings.get('media_cleanup_days', 7) }}">
+                    <button type="submit" class="btn btn-sm">Сохранить</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</section>
+
+{% include '_keys_modal.html' %}
+{% endblock %}
+
+{% block scripts %}
 <script>
-document.addEventListener('DOMContentLoaded', function() {
-    const cleanupEnabledCheckbox = document.getElementById('media_cleanup_enabled');
-    const daysContainer = document.getElementById('cleanup-days-container');
-    const daysSlider = document.getElementById('media_cleanup_days');
-    const daysValueSpan = document.getElementById('cleanup-days-value');
-
-    function toggleDaysContainer() {
-        if (cleanupEnabledCheckbox.checked) {
-            daysContainer.style.display = 'block';
-            if(daysSlider) daysSlider.disabled = false;
-        } else {
-            daysContainer.style.display = 'none';
-            if(daysSlider) daysSlider.disabled = true;
-        }
-    }
-
-    if(daysSlider && daysValueSpan) {
-        daysSlider.addEventListener('input', function() {
-            daysValueSpan.textContent = this.value;
+document.addEventListener('DOMContentLoaded', function () {
+    // Живой фильтр по списку чатов.
+    var filter = document.getElementById('chat-filter');
+    if (filter) {
+        filter.addEventListener('input', function () {
+            var q = this.value.trim().toLowerCase();
+            document.querySelectorAll('#chat-list .chat-item').forEach(function (item) {
+                item.style.display = !q || item.dataset.name.includes(q) ? '' : 'none';
+            });
         });
     }
-    
-    if(cleanupEnabledCheckbox) {
-        cleanupEnabledCheckbox.addEventListener('change', toggleDaysContainer);
-        toggleDaysContainer();
+
+    // Ползунок дней активен только когда очистка включена.
+    var enabled = document.getElementById('media_cleanup_enabled');
+    var daysField = document.getElementById('cleanup-days-field');
+    var slider = document.getElementById('media_cleanup_days');
+    var valueOut = document.getElementById('cleanup-days-value');
+
+    function syncDays() {
+        daysField.style.opacity = enabled.checked ? '1' : '.45';
+        slider.disabled = !enabled.checked;
     }
+    enabled.addEventListener('change', syncDays);
+    slider.addEventListener('input', function () { valueOut.textContent = this.value; });
+    syncDays();
+
+    document.getElementById('global-settings-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        App.postForm('{{ url_for("save_global_settings_route") }}', {
+            media_cleanup_enabled: enabled.checked,
+            media_cleanup_days: slider.value
+        });
+    });
+
+    ['open-keys', 'open-keys-2'].forEach(function (id) {
+        var btn = document.getElementById(id);
+        if (btn) btn.addEventListener('click', function () { KeyManager.open(); });
+    });
+
+    KeyManager.init();
 });
 </script>
 {% endblock %}

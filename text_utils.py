@@ -2,9 +2,9 @@ import re
 from reply_protocol import ANSWER_PLAIN_PATTERN
 
 # Служебный префикс, которым get_formatted_history размечает сообщения для модели:
-# "(ID: 12) \n[2026-08-06 12:04:00]\n<ник:Соня> текст" — части разделены переносами.
+# "(ID: 12) \n[2026-08-06 12:04:00]\n<ник:Соня> текст" - части разделены переносами.
 # Перед ним могут стоять команды react()/answer(), их оставляем в тексте.
-# Модели префикс нужен, а человеку в интерфейсе мешает — в вебе он показывается отдельно.
+# Модели префикс нужен, а человеку в интерфейсе мешает - в вебе он показывается отдельно.
 MESSAGE_PREFIX_RE = re.compile(
     r'^\s*(?P<lead>(?:(?:react\(\d+\)\[[^\]\n]*\]|' + ANSWER_PLAIN_PATTERN + r')\s*)*)'
     r'(?:\(ID:\s*(?P<id>\d+)\)\s*)?'
@@ -20,7 +20,7 @@ def split_message_prefix(text):
         text (str): текст в том виде, в каком его видит модель.
 
     Returns:
-        dict: {'id', 'time', 'sender', 'body'} — отсутствующие части равны None.
+        dict: {'id', 'time', 'sender', 'body'} - отсутствующие части равны None.
               Сам текст (body) возвращается без префикса.
     """
     if not text:
@@ -131,7 +131,7 @@ def replace_standalone_sticker_names(text: str) -> str:
     if not text or not re.search(r'[a-zA-Z]{3,}', text):
         return text
 
-    # raw_* — стикеры на карантине без имени, их модель не должна «угадывать».
+    # raw_* - стикеры на карантине без имени, их модель не должна «угадывать».
     sticker_codenames = sorted(
         (c for c in telegram_utils.STICKER_DB.keys() if not c.startswith('raw_')),
         key=len, reverse=True)

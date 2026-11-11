@@ -8,7 +8,7 @@ cd /d "%~dp0"
 
 if not exist ".env" (
     echo.
-    echo   Нет файла .env — создаю шаблон.
+    echo   Нет файла .env - создаю шаблон.
     echo.
     > .env echo INSTANCE_NUMBER=1
     >> .env echo TELAGRAMM_API_ID=
@@ -32,7 +32,7 @@ if errorlevel 1 (
 )
 
 :: Проверяем сами импорты: метка могла пропасть, а зависимости уже установлены.
-python -c "import flask, telethon, dotenv, colorama, PIL, aiohttp, emoji, openai, imageio_ffmpeg; from google import genai" > nul 2>&1
+python -c "import flask, telethon, dotenv, colorama, PIL, aiohttp, emoji, openai, imageio_ffmpeg, pytgcalls, scipy; from google import genai; import telethon.tl.types; assert hasattr(telethon.tl.types, 'InputGroupCallSlug'), 'telethon_old'" > nul 2>&1
 if errorlevel 1 (
     echo.
     echo   Первый запуск: устанавливаю зависимости, это займёт минуту...
@@ -44,36 +44,15 @@ if errorlevel 1 (
         pause
         exit /b 1
     )
-    :: Старый SDK конфликтует с новым — убираем, если остался.
+    :: Старый SDK конфликтует с новым - убираем, если остался.
     python -m pip uninstall -y google-generativeai > nul 2>&1
 )
 
-:: Общий счётчик бесплатных токенов OpenAI — одна библиотека на все проекты.
-python -c "import openai_budget" > nul 2>&1
-if errorlevel 1 if exist "%USERPROFILE%\openai_budget\pyproject.toml" (
-    echo   Ставлю общую библиотеку openai_budget...
-    python -m pip install -e "%USERPROFILE%\openai_budget" -q
-    if errorlevel 1 echo   Не удалось установить openai_budget. Проверка бесплатного лимита будет недоступна.
-)
-
-
-:: Общий учёт Gemini и список бесплатных моделей — вне папки проекта.
-python -c "import gemini_budget; assert callable(gemini_budget.free_models)" > nul 2>&1
-if errorlevel 1 (
-    if not exist "%USERPROFILE%\gemini_budget\pyproject.toml" (
-        echo   Не найдена общая библиотека Gemini: %USERPROFILE%\gemini_budget
-        echo   Установите её отдельно перед запуском программы.
-        pause
-        exit /b 1
-    )
-    echo   Ставлю общую библиотеку gemini_budget...
-    python -m pip install -e "%USERPROFILE%\gemini_budget" -q
-    if errorlevel 1 (
-        echo   Не удалось установить gemini_budget. Смотрите ошибку выше.
-        pause
-        exit /b 1
-    )
-)
+:: Общие библиотеки нейросетей - одна копия на все проекты пользователя:
+:: учёт квот Gemini и OpenAI и хранилище ключей с перебором ключей и моделей.
+call :ensure_lib openai_budget openai-budget "0,2" || exit /b 1
+call :ensure_lib gemini_budget gemini-budget "0,3" || exit /b 1
+call :ensure_lib ai_router ai-router "0,1" || exit /b 1
 
 python main.py --auto-account %*
 set "APP_EXIT_CODE=%ERRORLEVEL%"
@@ -83,3 +62,21 @@ echo.
 echo   Программа остановлена с ошибкой %APP_EXIT_CODE%. Смотрите сообщение выше.
 pause
 exit /b %APP_EXIT_CODE%
+
+:: Локальная копия в %USERPROFILE% важнее копии с GitHub; старая версия обновляется.
+:ensure_lib
+python -c "import sys, %1 as m; sys.exit(tuple(map(int, m.__version__.split('.')[:2])) < (%~3))" > nul 2>&1
+if not errorlevel 1 exit /b 0
+if exist "%USERPROFILE%\%1\pyproject.toml" (
+    echo   Ставлю общую библиотеку %1...
+    python -m pip install -e "%USERPROFILE%\%1" -q
+) else (
+    echo   Ставлю общую библиотеку %1 с GitHub...
+    python -m pip install --upgrade "git+https://github.com/biolog-end/%2.git" -q
+)
+if errorlevel 1 (
+    echo   Не удалось установить %1. Смотрите ошибку выше.
+    pause
+    exit /b 1
+)
+exit /b 0
