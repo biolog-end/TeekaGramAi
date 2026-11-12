@@ -1,98 +1,116 @@
-"""Единая точка работы с data/stickers.json.
+"""Единая точка работы со стикерами в БД teeka_shared.db.
 
-Схема v2: у каждого стикера есть quarantined, reviewed, use_count и last_used_ts.
-Читатель дописывает эти поля дефолтами на лету, так что старый файл не ломается.
-Наборы (записи с пустым списком stickers) остались как были - это описания паков.
-
-Карантин - это «модель получает стикер только текстом sticker(id=…), без картинки».
-Туда стикер попадает только после отказа модели (см. sticker_guard), а не при первой
-встрече. Незнакомые стикеры просто запоминаются как `raw_<id>` - без имени, но с
-картинкой в vision-режиме.
-
-Мутирующие операции берут блокировку модуля и сохраняют файл сразу, чтобы состояние
-на диске и в памяти жило не рассинхронизированным.
+Схема v2: наборы (sticker_sets) + сами стикеры (stickers). У каждого стикера есть
+quarantined, reviewed, use_count и last_used_ts. Карантин - это «модель получает
+стикер только текстом sticker(id=…), без картинки». Туда стикер попадает только после
+отказа модели (см. sticker_guard), а не при первой встрече. Незнакомые стикеры
+запоминаются как raw_<id> - без имени, но с картинкой в vision-режиме.
 """
 
-import json
 import logging
-import os
 import threading
 import time
-from shared_storage import locked, write_json
 
-STICKER_JSON_FILE = 'data/stickers.json'
-QUARANTINE_PREFIX = 'raw_'   # кодовое имя для стикера, пришедшего из чата, но ещё не названного
+import db
+
+STICKER_JSON_FILE = 'stickers'   # back-compat alias
+QUARANTINE_PREFIX = 'raw_'
 
 _lock = threading.RLock()
-_last_set_use = {}   # {set_name: ts} - только для «человечной» задержки, на диск не идёт
+_last_set_use = {}   # {set_name: ts} - только для «человечной» задержки
 
 
-def _default_sticker(record):
-    """Дописывает недостающие поля стикера, чтобы старый файл был совместим."""
+def _sticker_row_to_dict(row):
     return {
-        'id': record.get('id'),
-        'access_hash': record.get('access_hash'),
-        'set_id': record.get('set_id'),
-        'set_access_hash': record.get('set_access_hash'),
-        'set_title': record.get('set_title', ''),
-        'set_short_name': record.get('set_short_name', ''),
-        'emoji': record.get('emoji', ''),
-        'quarantined': bool(record.get('quarantined', False)),
-        # Пользователь уже принял решение по карантинному стикеру - в списке ревью не показывать.
-        'reviewed': bool(record.get('reviewed', False)),
-        'use_count': int(record.get('use_count', 0)),
-        'last_used_ts': float(record.get('last_used_ts', 0)),
+        'id': int(row['id']),
+        'access_hash': row['access_hash'],
+        'set_id': row['set_id'],
+        'set_access_hash': row['set_access_hash'],
+        'set_title': row['set_title'] or '',
+        'set_short_name': row['set_short_name'] or '',
+        'emoji': row['emoji'] or '',
+        'quarantined': bool(row['quarantined']),
+        'reviewed': bool(row['reviewed']),
+        'use_count': int(row['use_count'] or 0),
+        'last_used_ts': float(row['last_used_ts'] or 0),
     }
 
 
 def load():
-    """Читает файл со стикерами, приводя записи к схеме v2."""
+    """{codename: {enabled, description, stickers: [...]}} - как в старом JSON."""
     with _lock:
         try:
-            if not os.path.exists(STICKER_JSON_FILE):
-                return {}
-            with open(STICKER_JSON_FILE, 'r', encoding='utf-8') as f:
-                raw = json.load(f)
-        except (json.JSONDecodeError, IOError, ValueError) as e:
-            logging.warning(f"Не удалось прочитать {STICKER_JSON_FILE}: {e}")
+            sets = {row['codename']: {
+                        'enabled': bool(row['enabled']),
+                        'description': row['description'] or '',
+                        'stickers': []}
+                    for row in db.shared().execute(
+                        'SELECT codename, enabled, description FROM sticker_sets').fetchall()}
+            for row in db.shared().execute('SELECT * FROM stickers').fetchall():
+                record = sets.setdefault(row['set_codename'],
+                                         {'enabled': True, 'description': '', 'stickers': []})
+                record['stickers'].append(_sticker_row_to_dict(row))
+            return sets
+        except Exception as e:
+            logging.warning('Не удалось прочитать стикеры: %s', e)
             return {}
 
-        result = {}
-        for codename, data in (raw or {}).items():
-            if not isinstance(data, dict):
-                continue
-            result[codename] = {
-                'enabled': bool(data.get('enabled', True)),
-                'description': data.get('description', ''),
-                'stickers': [_default_sticker(s) for s in (data.get('stickers') or [])
-                             if isinstance(s, dict) and s.get('id') is not None],
-            }
-        return result
 
-
-@locked(lambda: STICKER_JSON_FILE)
 def save(data):
-    """Пишет обновлённые данные на диск."""
+    """Полная перезапись (как старое write_json). Атомарно в одной транзакции."""
     with _lock:
         try:
-            os.makedirs(os.path.dirname(STICKER_JSON_FILE), exist_ok=True)
-            write_json(STICKER_JSON_FILE, data)
+            with db.transaction(db.shared()) as conn:
+                conn.execute('DELETE FROM stickers')
+                conn.execute('DELETE FROM sticker_sets')
+                for codename, record in (data or {}).items():
+                    if not isinstance(record, dict):
+                        continue
+                    conn.execute(
+                        'INSERT INTO sticker_sets (codename, enabled, description) VALUES (?, ?, ?)',
+                        (codename, int(bool(record.get('enabled', True))),
+                         str(record.get('description') or '')),
+                    )
+                    for s in record.get('stickers') or []:
+                        if not isinstance(s, dict) or s.get('id') is None:
+                            continue
+                        try:
+                            sid = int(s['id'])
+                        except (TypeError, ValueError):
+                            continue
+                        conn.execute(
+                            'INSERT INTO stickers '
+                            '(id, set_codename, access_hash, set_id, set_access_hash, set_title, '
+                            'set_short_name, emoji, quarantined, reviewed, use_count, last_used_ts) '
+                            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                            (sid, codename, s.get('access_hash'),
+                             s.get('set_id'), s.get('set_access_hash'),
+                             s.get('set_title') or '', s.get('set_short_name') or '',
+                             s.get('emoji') or '',
+                             int(bool(s.get('quarantined', False))),
+                             int(bool(s.get('reviewed', False))),
+                             int(s.get('use_count') or 0),
+                             float(s.get('last_used_ts') or 0)),
+                        )
             return True
-        except IOError as e:
-            logging.error(f"Не удалось сохранить {STICKER_JSON_FILE}: {e}")
+        except Exception as e:
+            logging.error('Не удалось сохранить стикеры: %s', e)
             return False
 
 
 # ---------------------------------------------------------------------------
-# Поиск и итерация
+# Поиск и итерация (над свежими данными из БД)
 # ---------------------------------------------------------------------------
 
 def all_stickers(data=None):
-    """Плоский список (codename, sticker) - по всему файлу."""
-    data = load() if data is None else data
-    for codename, record in data.items():
-        for sticker in record.get('stickers') or []:
-            yield codename, sticker
+    """Плоский список (codename, sticker). Если data передан - работает по нему."""
+    if data is not None:
+        for codename, record in data.items():
+            for sticker in record.get('stickers') or []:
+                yield codename, sticker
+        return
+    for row in db.shared().execute('SELECT * FROM stickers').fetchall():
+        yield row['set_codename'], _sticker_row_to_dict(row)
 
 
 def telegram_sticker_meta(document):
@@ -100,7 +118,7 @@ def telegram_sticker_meta(document):
 
     ``set_title`` обычно отсутствует у самого документа: его позже дополняет
     AI-поиск через ``messages.GetStickerSet``. ``set_reference`` нужен только
-    для этого запроса и в JSON не сохраняется.
+    для этого запроса и в БД не сохраняется.
     """
     reference = (getattr(document, 'set', None)
                  or getattr(document, 'stickerset', None))
@@ -123,94 +141,107 @@ def telegram_sticker_meta(document):
 
 
 def telegram_set_meta(document):
-    """Возвращает ``(set_id, access_hash)`` из Telegram-документа стикера.
-
-    В Telethon ссылка на набор обычно лежит не на самом ``Document``, а в
-    ``DocumentAttributeSticker.stickerset``. Прямые поля оставлены как запасной
-    путь для тестовых объектов и совместимости с другими версиями библиотеки.
-    """
+    """Возвращает ``(set_id, access_hash)`` из Telegram-документа стикера."""
     meta = telegram_sticker_meta(document)
     return meta['set_id'], meta['set_access_hash']
 
 
 def find_by_id(sticker_id, data=None):
-    """Возвращает (codename, sticker) или (None, None), если такого id нет."""
+    """(codename, sticker) или (None, None), если такого id нет."""
     try:
         sticker_id = int(sticker_id)
     except (TypeError, ValueError):
         return None, None
-    data = load() if data is None else data
-    for codename, sticker in all_stickers(data):
-        if sticker.get('id') == sticker_id:
-            return codename, sticker
-    return None, None
+    if data is not None:
+        for codename, sticker in all_stickers(data):
+            if sticker.get('id') == sticker_id:
+                return codename, sticker
+        return None, None
+    row = db.shared().execute('SELECT * FROM stickers WHERE id = ?', (sticker_id,)).fetchone()
+    if row is None:
+        return None, None
+    return row['set_codename'], _sticker_row_to_dict(row)
 
 
 def id_to_codename(data=None):
-    """{sticker_id: codename} для названных стикеров. raw_* пропускаем - это не имя."""
+    """{sticker_id: codename} для названных стикеров. raw_* пропускаем."""
     mapping = {}
-    for codename, sticker in all_stickers(data):
-        if codename.startswith(QUARANTINE_PREFIX):
-            continue
-        sid = sticker.get('id')
-        if sid is not None:
-            mapping[int(sid)] = codename
+    if data is not None:
+        for codename, sticker in all_stickers(data):
+            if codename.startswith(QUARANTINE_PREFIX):
+                continue
+            sid = sticker.get('id')
+            if sid is not None:
+                mapping[int(sid)] = codename
+        return mapping
+    for row in db.shared().execute(
+            'SELECT id, set_codename FROM stickers WHERE set_codename NOT LIKE ?',
+            (QUARANTINE_PREFIX + '%',)).fetchall():
+        mapping[int(row['id'])] = row['set_codename']
     return mapping
 
 
 def known_ids(data=None):
     """Все id из базы, включая безымянные raw_*."""
-    return {int(s['id']) for _, s in all_stickers(data) if s.get('id') is not None}
+    if data is not None:
+        return {int(s['id']) for _, s in all_stickers(data) if s.get('id') is not None}
+    return {int(row['id']) for row in db.shared().execute('SELECT id FROM stickers').fetchall()}
 
 
 def quarantined_ids(data=None):
     """id стикеров, которые модель должна получать только текстом."""
-    return {int(s['id']) for _, s in all_stickers(data) if s.get('quarantined') and s.get('id') is not None}
+    if data is not None:
+        return {int(s['id']) for _, s in all_stickers(data)
+                if s.get('quarantined') and s.get('id') is not None}
+    return {int(row['id']) for row in db.shared().execute(
+        'SELECT id FROM stickers WHERE quarantined = 1').fetchall()}
 
 
 # ---------------------------------------------------------------------------
 # Автоматическое пополнение из чата
 # ---------------------------------------------------------------------------
 
-@locked(lambda: STICKER_JSON_FILE)
 def ingest_unknown(sticker_id, access_hash, set_id=None, set_access_hash=None,
                    set_title='', set_short_name='', emoji=''):
-    """Запоминает незнакомый стикер как `raw_<id>` - чтобы знать access_hash и пак.
+    """Запоминает незнакомый стикер как raw_<id>.
 
-    Идемпотентно: если стикер уже где-то есть - просто дописывает set_id, если пропал.
-    Возвращает True, если это была новая запись.
+    Идемпотентно: если стикер уже где-то есть - дописывает set_id/access_hash, если их нет.
+    True, если это была новая запись.
     """
     try:
         sticker_id = int(sticker_id)
     except (TypeError, ValueError):
         return False
-
-    with _lock:
-        data = load()
-        existing_codename, existing = find_by_id(sticker_id, data)
-        if existing:
-            changed = False
-            for field, value in (
-                    ('set_id', set_id), ('set_access_hash', set_access_hash),
-                    ('set_title', set_title), ('set_short_name', set_short_name),
-                    ('emoji', emoji)):
-                if value and not existing.get(field):
-                    existing[field] = value
-                    changed = True
-            if changed:
-                save(data)
+    with _lock, db.transaction(db.shared()) as conn:
+        row = conn.execute('SELECT * FROM stickers WHERE id = ?', (sticker_id,)).fetchone()
+        if row is not None:
+            updates = []
+            params = []
+            for field, value in (('set_id', set_id), ('set_access_hash', set_access_hash),
+                                 ('set_title', set_title), ('set_short_name', set_short_name),
+                                 ('emoji', emoji)):
+                if value and not row[field]:
+                    updates.append(f'{field} = ?')
+                    params.append(value)
+            if updates:
+                params.append(sticker_id)
+                conn.execute(f'UPDATE stickers SET {", ".join(updates)} WHERE id = ?', params)
             return False
 
         codename = f"{QUARANTINE_PREFIX}{sticker_id}"
-        record = data.setdefault(codename, {'enabled': True, 'description': '', 'stickers': []})
-        record['stickers'].append({
-            'id': sticker_id, 'access_hash': access_hash,
-            'set_id': set_id, 'set_access_hash': set_access_hash,
-            'set_title': set_title or '', 'set_short_name': set_short_name or '',
-            'emoji': emoji or '',
-            'quarantined': False, 'reviewed': False, 'use_count': 0, 'last_used_ts': 0,
-        })
-        save(data)
+        conn.execute(
+            'INSERT INTO sticker_sets (codename, enabled, description) VALUES (?, 1, \'\') '
+            'ON CONFLICT(codename) DO NOTHING',
+            (codename,),
+        )
+        conn.execute(
+            'INSERT INTO stickers '
+            '(id, set_codename, access_hash, set_id, set_access_hash, set_title, '
+            'set_short_name, emoji, quarantined, reviewed, use_count, last_used_ts) '
+            'VALUES (?,?,?,?,?,?,?,?,0,0,0,0)',
+            (sticker_id, codename, access_hash, set_id, set_access_hash,
+             set_title or '', set_short_name or '', emoji or ''),
+        )
         return True
 
 
@@ -218,12 +249,8 @@ def ingest_unknown(sticker_id, access_hash, set_id=None, set_access_hash=None,
 # Карантин и ревью
 # ---------------------------------------------------------------------------
 
-@locked(lambda: STICKER_JSON_FILE)
 def quarantine(sticker_ids):
-    """Отправляет стикеры в карантин после отказа модели.
-
-    Возвращает число стикеров, у которых флаг действительно изменился.
-    """
+    """Отправляет стикеры в карантин после отказа модели. Возвращает число изменившихся."""
     wanted = set()
     for sid in sticker_ids or []:
         try:
@@ -232,69 +259,55 @@ def quarantine(sticker_ids):
             continue
     if not wanted:
         return 0
-
-    with _lock:
-        data = load()
-        changed = 0
-        for _, sticker in all_stickers(data):
-            if sticker.get('id') in wanted and not sticker.get('quarantined'):
-                sticker['quarantined'] = True
-                sticker['reviewed'] = False
-                changed += 1
-        if changed:
-            save(data)
-        return changed
+    with _lock, db.transaction(db.shared()) as conn:
+        placeholders = ','.join('?' for _ in wanted)
+        cur = conn.execute(
+            f'UPDATE stickers SET quarantined = 1, reviewed = 0 '
+            f'WHERE quarantined = 0 AND id IN ({placeholders})',
+            tuple(wanted),
+        )
+        return cur.rowcount or 0
 
 
 def list_quarantined():
     """Карантинные стикеры, по которым пользователь ещё не принял решение."""
-    result = []
-    data = load()
-    for codename, sticker in all_stickers(data):
-        if sticker.get('quarantined') and not sticker.get('reviewed'):
-            result.append({
-                'sticker_id': sticker['id'],
-                'codename': codename,
-                'set_id': sticker.get('set_id'),
-                'description': data.get(codename, {}).get('description', ''),
-            })
-    return result
+    rows = db.shared().execute(
+        'SELECT s.id, s.set_codename, s.set_id, COALESCE(ss.description, \'\') AS description '
+        'FROM stickers s LEFT JOIN sticker_sets ss ON ss.codename = s.set_codename '
+        'WHERE s.quarantined = 1 AND s.reviewed = 0').fetchall()
+    return [{'sticker_id': int(row['id']), 'codename': row['set_codename'],
+             'set_id': row['set_id'], 'description': row['description'] or ''}
+            for row in rows]
 
 
-@locked(lambda: STICKER_JSON_FILE)
 def release(sticker_id):
     """Снимает карантин: модель снова получит стикер картинкой (имя не меняется)."""
-    with _lock:
-        data = load()
-        codename, sticker = find_by_id(sticker_id, data)
-        if not sticker:
+    with _lock, db.transaction(db.shared()) as conn:
+        row = conn.execute('SELECT set_codename FROM stickers WHERE id = ?',
+                           (int(sticker_id),)).fetchone()
+        if row is None:
             return False, 'Стикер не найден.'
-        sticker['quarantined'] = False
-        sticker['reviewed'] = False
-        save(data)
-        return True, codename
+        conn.execute('UPDATE stickers SET quarantined = 0, reviewed = 0 WHERE id = ?',
+                     (int(sticker_id),))
+        return True, row['set_codename']
 
 
-@locked(lambda: STICKER_JSON_FILE)
 def ignore(sticker_id):
     """Оставляет стикер в карантине (текстом), но убирает из списка ревью."""
-    with _lock:
-        data = load()
-        codename, sticker = find_by_id(sticker_id, data)
-        if not sticker:
+    with _lock, db.transaction(db.shared()) as conn:
+        row = conn.execute('SELECT set_codename FROM stickers WHERE id = ?',
+                           (int(sticker_id),)).fetchone()
+        if row is None:
             return False, 'Стикер не найден.'
-        sticker['reviewed'] = True
-        save(data)
-        return True, codename
+        conn.execute('UPDATE stickers SET reviewed = 1 WHERE id = ?', (int(sticker_id),))
+        return True, row['set_codename']
 
 
-@locked(lambda: STICKER_JSON_FILE)
 def describe(sticker_id, new_codename, description=''):
     """Переносит стикер под новое кодовое имя и пишет описание.
 
-    Карантин не трогает: карантинный стикер так и остаётся «текстовым», но теперь
+    Карантин не трогает: карантинный стикер остаётся «текстовым», но теперь
     с именем - модель понимает, что это, и может его отправить.
-    Если кодовое имя занято другим набором - стикер добавляется туда.
     """
     new_codename = (new_codename or '').strip().lower()
     if not new_codename:
@@ -302,41 +315,46 @@ def describe(sticker_id, new_codename, description=''):
     if not all(ch.isalnum() or ch in '_-' for ch in new_codename):
         return False, 'В имени только латиница, цифры, _ и -.'
 
-    with _lock:
-        data = load()
-        old_codename, sticker = find_by_id(sticker_id, data)
-        if not sticker:
+    with _lock, db.transaction(db.shared()) as conn:
+        row = conn.execute('SELECT set_codename FROM stickers WHERE id = ?',
+                           (int(sticker_id),)).fetchone()
+        if row is None:
             return False, 'Стикер не найден.'
-
-        sticker['reviewed'] = True
+        old_codename = row['set_codename']
         if old_codename != new_codename:
-            data.setdefault(new_codename, {'enabled': True, 'description': '', 'stickers': []})
-            data[new_codename]['stickers'].append(sticker)
+            conn.execute(
+                'INSERT INTO sticker_sets (codename, enabled, description) VALUES (?, 1, ?) '
+                'ON CONFLICT(codename) DO UPDATE SET description = CASE WHEN ? != \'\' '
+                'THEN excluded.description ELSE sticker_sets.description END',
+                (new_codename, description or '', description or ''),
+            )
+            conn.execute('UPDATE stickers SET set_codename = ?, reviewed = 1 WHERE id = ?',
+                         (new_codename, int(sticker_id)))
+            # Пустой raw_ набор больше ничего не значит.
+            if old_codename.startswith(QUARANTINE_PREFIX):
+                remaining = conn.execute('SELECT 1 FROM stickers WHERE set_codename = ? LIMIT 1',
+                                         (old_codename,)).fetchone()
+                if remaining is None:
+                    conn.execute('DELETE FROM sticker_sets WHERE codename = ?', (old_codename,))
+        else:
+            conn.execute('UPDATE stickers SET reviewed = 1 WHERE id = ?', (int(sticker_id),))
             if description:
-                data[new_codename]['description'] = description
-            data[old_codename]['stickers'] = [s for s in data[old_codename]['stickers']
-                                              if s.get('id') != sticker['id']]
-            # Опустевшая raw_ запись больше ничего не значит.
-            if not data[old_codename]['stickers'] and old_codename.startswith(QUARANTINE_PREFIX):
-                del data[old_codename]
-        elif description:
-            data[new_codename]['description'] = description
-
-        save(data)
+                conn.execute('UPDATE sticker_sets SET description = ? WHERE codename = ?',
+                             (description, new_codename))
         return True, new_codename
 
 
-@locked(lambda: STICKER_JSON_FILE)
 def describe_set(set_name, description):
     """Пишет описание пака (набора)."""
     set_name = (set_name or '').strip().lower()
     if not set_name:
         return False
-    with _lock:
-        data = load()
-        record = data.setdefault(set_name, {'enabled': True, 'description': '', 'stickers': []})
-        record['description'] = description
-        save(data)
+    with _lock, db.transaction(db.shared()) as conn:
+        conn.execute(
+            'INSERT INTO sticker_sets (codename, enabled, description) VALUES (?, 1, ?) '
+            'ON CONFLICT(codename) DO UPDATE SET description = excluded.description',
+            (set_name, description),
+        )
         return True
 
 
@@ -344,22 +362,21 @@ def describe_set(set_name, description):
 # Учёт использования - для «человечной» задержки перед отправкой
 # ---------------------------------------------------------------------------
 
-@locked(lambda: STICKER_JSON_FILE)
 def record_use(sticker_id):
     """Отмечает, что стикер только что был отправлен нами."""
-    with _lock:
-        data = load()
-        codename, sticker = find_by_id(sticker_id, data)
-        if not sticker:
+    now = time.time()
+    with _lock, db.transaction(db.shared()) as conn:
+        row = conn.execute('SELECT set_codename FROM stickers WHERE id = ?',
+                           (int(sticker_id),)).fetchone()
+        if row is None:
             return
-        now = time.time()
-        sticker['use_count'] = int(sticker.get('use_count', 0)) + 1
-        sticker['last_used_ts'] = now
-        save(data)
-        # Ключ «набор» для эвристики задержки - это префикс кодового имени до последнего _,
-        # так работал старый structure_sticker_data. Без диска, только в памяти.
-        set_key = codename.rsplit('_', 1)[0] if '_' in codename else codename
-        _last_set_use[set_key] = now
+        conn.execute(
+            'UPDATE stickers SET use_count = use_count + 1, last_used_ts = ? WHERE id = ?',
+            (now, int(sticker_id)),
+        )
+        codename = row['set_codename']
+    set_key = codename.rsplit('_', 1)[0] if '_' in codename else codename
+    _last_set_use[set_key] = now
 
 
 def last_set_use_ago(codename):

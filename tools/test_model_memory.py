@@ -80,6 +80,21 @@ def fake_clients(**by_secret):
 
 
 class ModelAndMemoryTests(unittest.TestCase):
+    """Общий setUp/tearDown: каждому тесту - свежая изолированная БД."""
+
+    def setUp(self):
+        import db as _db, tempfile as _tf
+        self._db_dir = _tf.mkdtemp(prefix='teeka_mm_')
+        _db._reset_for_tests(os.path.join(self._db_dir, 'shared.db'),
+                             os.path.join(self._db_dir, 'private.db'))
+        _db.ensure_schema()
+
+    def tearDown(self):
+        import db as _db, shutil as _sh
+        _db._reset_for_tests(os.path.join(self._db_dir, 'shared.db'),
+                             os.path.join(self._db_dir, 'private.db'))
+        _sh.rmtree(self._db_dir, ignore_errors=True)
+
     def test_sticker_describer_prompt_catalog_and_variant_storage(self):
         fixture = {
             'menhera_chan': {'enabled': True, 'description': 'героиня Menhera', 'stickers': []},
@@ -623,8 +638,7 @@ class ModelAndMemoryTests(unittest.TestCase):
             self.assertEqual(client.post('/save_chat_settings/-1000', data=invalid_dm).status_code, 400)
             self.assertEqual(settings_manager.get_chat_settings(-1000)['cluster_dm_settings_overrides'],
                              overrides)
-            with open(settings_manager.CHAT_SETTINGS_FILE, encoding='utf-8') as stream:
-                saved = json.load(stream)
+            saved = {str(k): v for k, v in settings_manager.load_chat_settings().items()}
             self.assertEqual(saved['-1000']['character_specifics']['anna']['advanced_settings']['lexicon_rules'], chat_rules)
             invalid = dict(form, lexicon_rules='[{"find":"x","chance":2}]')
             response = client.post('/save_chat_settings/-1000', data=invalid)
@@ -680,49 +694,54 @@ class ModelAndMemoryTests(unittest.TestCase):
         self.assertEqual(settings_manager._with_current_timeout(explicit)['auto_fallback_request_timeout_s'], 120)
 
     def test_instances_keep_character_and_chat_settings_separate(self):
+        """Два инстанса - две приватные БД; переключение через db._reset_for_tests."""
+        import db as _db
         anna_rules = [{'find': 'привет', 'replace': 'привета', 'chance': 1}]
         oleg_rules = [{'find': 'привет', 'replace': 'здравствуйте', 'chance': .5}]
         characters = {'anna': {'name': 'Анна', 'advanced_settings': {'lexicon_rules': anna_rules}},
                       'oleg': {'name': 'Олег', 'advanced_settings': {'lexicon_rules': oleg_rules}}}
-        with tempfile.TemporaryDirectory() as temp_dir, \
-             patch.object(instance_paths, 'ROOT', Path(temp_dir)), \
-             patch.object(instance_paths, 'IS_MANAGED', True), \
-             patch.object(character_utils, 'get_character', side_effect=characters.get):
-            with patch.object(instance_paths, 'INSTANCE_ID', 'a' * 32):
-                anna_file = instance_paths.private_path('chat_settings.json')
-            with patch.object(instance_paths, 'INSTANCE_ID', 'b' * 32):
-                oleg_file = instance_paths.private_path('chat_settings.json')
-            self.assertNotEqual(anna_file, oleg_file)
-            root_file = str(Path(temp_dir) / 'data' / 'chat_settings.json')
+        temp_dir = tempfile.mkdtemp()
+        try:
+            shared_db = os.path.join(temp_dir, 'shared.db')
+            anna_db = os.path.join(temp_dir, 'anna.db')
+            oleg_db = os.path.join(temp_dir, 'oleg.db')
 
-            with patch.object(settings_manager, 'LEGACY_CHAT_SETTINGS_FILE', root_file):
-                with patch.object(settings_manager, 'CHAT_SETTINGS_FILE', root_file):
-                    settings_manager.save_chat_settings({-1000: {'active_character_id': 'anna'}})
-                with patch.object(settings_manager, 'CHAT_SETTINGS_FILE', anna_file):
-                    self.assertEqual(settings_manager.get_chat_settings(-1000)['active_character_id'], 'anna')
-                    web_routes._store_advanced_settings(-1000, 'anna', {'duplication_chance': .01}, False)
-                with patch.object(settings_manager, 'CHAT_SETTINGS_FILE', oleg_file):
-                    with patch.object(instance_paths, 'IS_MANAGED', False), main.app.test_client() as client:
-                        response = client.post('/chat/-1000/set_active_character', data={'character_id': 'oleg'})
-                        self.assertEqual(response.status_code, 200)
-                        response = client.post('/chat/-1000/set_model', data={'model_name': 'gpt-4.1-nano'})
-                        self.assertEqual(response.status_code, 200)
-                    settings = settings_manager.get_chat_settings(-1000)
-                    self.assertEqual(settings['active_character_id'], 'oleg')
-                    self.assertEqual(settings['model_name'], 'gpt-4.1-nano')
-                    self.assertEqual(settings['duplication_chance'], .002)
-                    self.assertEqual(settings['lexicon_rules'], oleg_rules)
-                with patch.object(settings_manager, 'CHAT_SETTINGS_FILE', root_file):
-                    self.assertEqual(settings_manager.get_chat_settings(-1000)['active_character_id'], 'anna')
-                    settings_manager.save_chat_settings({-1000: {'active_character_id': 'oleg'}})
-                with patch.object(settings_manager, 'CHAT_SETTINGS_FILE', anna_file):
-                    settings = settings_manager.get_chat_settings(-1000)
-                    self.assertEqual(settings['active_character_id'], 'anna')
-                    self.assertEqual(settings['duplication_chance'], .01)
-                    self.assertEqual(settings['model_name'], '')
-                    self.assertEqual(settings['lexicon_rules'], anna_rules)
-                with open(oleg_file, encoding='utf-8') as stream:
-                    self.assertEqual(json.load(stream)['-1000']['active_character_id'], 'oleg')
+            def switch(private):
+                _db._reset_for_tests(shared_db, private)
+                _db.ensure_schema()
+
+            with patch.object(character_utils, 'get_character', side_effect=characters.get):
+                switch(anna_db)
+                settings_manager.save_chat_settings({-1000: {'active_character_id': 'anna'}})
+                self.assertEqual(settings_manager.get_chat_settings(-1000)['active_character_id'], 'anna')
+                web_routes._store_advanced_settings(-1000, 'anna', {'duplication_chance': .01}, False)
+
+                switch(oleg_db)
+                with main.app.test_client() as client:
+                    response = client.post('/chat/-1000/set_active_character', data={'character_id': 'oleg'})
+                    self.assertEqual(response.status_code, 200)
+                    response = client.post('/chat/-1000/set_model', data={'model_name': 'gpt-4.1-nano'})
+                    self.assertEqual(response.status_code, 200)
+                settings = settings_manager.get_chat_settings(-1000)
+                self.assertEqual(settings['active_character_id'], 'oleg')
+                self.assertEqual(settings['model_name'], 'gpt-4.1-nano')
+                self.assertEqual(settings['duplication_chance'], .002)
+                self.assertEqual(settings['lexicon_rules'], oleg_rules)
+
+                switch(anna_db)
+                settings = settings_manager.get_chat_settings(-1000)
+                self.assertEqual(settings['active_character_id'], 'anna')
+                self.assertEqual(settings['duplication_chance'], .01)
+                self.assertEqual(settings['model_name'], '')
+                self.assertEqual(settings['lexicon_rules'], anna_rules)
+
+                # Прямой запрос в oleg_db, чтобы проверить, что модель записалась именно туда.
+                switch(oleg_db)
+                self.assertEqual(settings_manager.get_chat_settings(-1000)['active_character_id'], 'oleg')
+        finally:
+            _db._reset_for_tests(shared_db, anna_db)
+            import shutil
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_selector_groups_and_paid_models_last(self):
         options = web_routes._model_options(include_live=False)

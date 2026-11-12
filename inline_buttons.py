@@ -18,15 +18,13 @@
 import asyncio
 import json
 import logging
-import os
 import re
 import threading
 import time
 
-from instance_paths import private_path
+import db
 from reply_protocol import normalize_hint
 
-FILE = private_path('button_presses.json')
 PRESSES_PER_MESSAGE = 5
 # Сколько ждать правки сообщения ботом после нажатия: опрос через 1.5, 3 и 5 с.
 CHANGE_POLL_S = (1.5, 1.5, 2.0)
@@ -49,38 +47,39 @@ _changed_lock = threading.Lock()
 
 # ---------------------------------------------------------------- журнал
 
-def _load():
-    try:
-        with open(FILE, encoding='utf-8') as stream:
-            data = json.load(stream)
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        logging.warning('Не удалось прочитать журнал нажатий кнопок.')
-        return {}
-
-
-def _save(data):
-    os.makedirs(os.path.dirname(FILE), exist_ok=True)
-    temp = FILE + '.tmp'
-    with open(temp, 'w', encoding='utf-8') as stream:
-        json.dump(data, stream, ensure_ascii=False)
-    os.replace(temp, FILE)
-
-
 def remember_press(chat_id, message_id, number, text, answer=''):
+    entry = {'n': number, 'text': text, 'answer': answer or '', 'at': time.time()}
     with _lock:
-        data = _load()
-        entries = data.setdefault(str(chat_id), {}).setdefault(str(message_id), [])
-        entries.append({'n': number, 'text': text, 'answer': answer or '', 'at': time.time()})
-        del entries[:-PRESSES_PER_MESSAGE]
-        _save(data)
+        with db.transaction(db.private()) as conn:
+            row = conn.execute(
+                'SELECT data FROM button_presses WHERE chat_id = ? AND message_id = ?',
+                (int(chat_id), int(message_id))).fetchone()
+            try:
+                entries = json.loads(row['data']) if row else []
+                if not isinstance(entries, list): entries = []
+            except (TypeError, ValueError):
+                entries = []
+            entries.append(entry)
+            del entries[:-PRESSES_PER_MESSAGE]
+            conn.execute(
+                'INSERT INTO button_presses (chat_id, message_id, data) VALUES (?, ?, ?) '
+                'ON CONFLICT(chat_id, message_id) DO UPDATE SET data = excluded.data',
+                (int(chat_id), int(message_id), json.dumps(entries, ensure_ascii=False)))
 
 
 def presses_for_chat(chat_id):
-    with _lock:
-        return dict(_load().get(str(chat_id), {}))
+    rows = db.private().execute(
+        'SELECT message_id, data FROM button_presses WHERE chat_id = ?',
+        (int(chat_id),)).fetchall()
+    result = {}
+    for row in rows:
+        try:
+            value = json.loads(row['data'])
+            if isinstance(value, list):
+                result[str(row['message_id'])] = value
+        except (TypeError, ValueError):
+            continue
+    return result
 
 
 # ---------------------------------------------------------------- разметка

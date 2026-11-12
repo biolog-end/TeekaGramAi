@@ -255,13 +255,15 @@ class SessionTests(unittest.TestCase):
 
 class ConfigTests(unittest.TestCase):
     def setUp(self):
+        import db
         folder = tempfile.mkdtemp()
-        self.chat_file = os.path.join(folder, 'chat_settings.json')
+        db._reset_for_tests(os.path.join(folder, 'shared.db'),
+                            os.path.join(folder, 'private.db'))
+        db.ensure_schema()
+        self.addCleanup(lambda: db._reset_for_tests(os.path.join(folder, 'shared.db'),
+                                                    os.path.join(folder, 'private.db')))
         for target, name, value in (
-                (settings_manager, 'CHAT_SETTINGS_FILE', self.chat_file),
-                (settings_manager, 'LEGACY_CHAT_SETTINGS_FILE', self.chat_file),
-                (scattered, 'CONFIG_FILE', os.path.join(folder, 'scattered_mode.json')),
-                (character_utils, 'get_character', lambda character_id: {'name': 'X'} if character_id == 'c' else None)):
+                (character_utils, 'get_character', lambda character_id: {'name': 'X'} if character_id == 'c' else None),):
             patcher = patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)

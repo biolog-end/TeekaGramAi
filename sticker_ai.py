@@ -19,14 +19,15 @@ import random
 import re
 import time
 
+import db
 import gemini_utils
 import providers
 import sticker_guard
 import sticker_store
-from shared_storage import locked, read_json, write_json
 
 STICKER_AI_LOG = "logs/sticker_ai.log"
-STICKER_AI_SETTINGS_FILE = "data/sticker_ai_settings.json"
+STICKER_AI_SETTINGS_KEY = 'sticker_ai_settings'
+STICKER_AI_SETTINGS_FILE = STICKER_AI_SETTINGS_KEY   # back-compat alias
 
 # По одному запросу - не больше, иначе легко улететь в квоту 429 и в лимит контекста.
 BATCH_SIZE = 12
@@ -63,22 +64,23 @@ pack_name и pack_description можно оставить пустыми. Воз
 
 
 def get_system_prompt():
-    data = read_json(STICKER_AI_SETTINGS_FILE, {}) or {}
-    value = data.get('system_prompt')
+    data = db.kv_get(db.shared(), 'kv_shared', STICKER_AI_SETTINGS_KEY, default={}) or {}
+    value = data.get('system_prompt') if isinstance(data, dict) else None
     return value if isinstance(value, str) and value.strip() else DEFAULT_DESCRIBER_SYSTEM_PROMPT
 
 
-@locked(lambda: STICKER_AI_SETTINGS_FILE)
 def save_system_prompt(value):
     if not isinstance(value, str) or not value.strip():
         raise ValueError('Системный текст описателя не может быть пустым.')
-    write_json(STICKER_AI_SETTINGS_FILE, {'system_prompt': value})
+    with db.transaction(db.shared()) as conn:
+        db.kv_set(conn, 'kv_shared', STICKER_AI_SETTINGS_KEY, {'system_prompt': value})
     return value
 
 
-@locked(lambda: STICKER_AI_SETTINGS_FILE)
 def reset_system_prompt():
-    write_json(STICKER_AI_SETTINGS_FILE, {'system_prompt': DEFAULT_DESCRIBER_SYSTEM_PROMPT})
+    with db.transaction(db.shared()) as conn:
+        db.kv_set(conn, 'kv_shared', STICKER_AI_SETTINGS_KEY,
+                  {'system_prompt': DEFAULT_DESCRIBER_SYSTEM_PROMPT})
     return DEFAULT_DESCRIBER_SYSTEM_PROMPT
 
 

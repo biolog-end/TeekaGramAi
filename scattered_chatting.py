@@ -24,11 +24,10 @@ import telegram_utils
 from auto_chat_cycle import (AutoChatState, check_auto_chat,
                              register_chat as register_auto_chat,
                              unregister_chat as unregister_auto_chat)
-from instance_paths import private_path
-from shared_storage import file_lock, read_json, write_json
+import db
 
 
-CONFIG_FILE = private_path('scattered_mode.json')
+CONFIG_KEY = 'scattered_mode'
 DEFAULT_CONFIG = {'character_id': None, 'max_threads': 1, 'default_context': '',
                   'blacklist': [], 'enabled': False}
 # От этого аккаунта приходят коды входа и прочие служебные уведомления Telegram.
@@ -64,10 +63,15 @@ def is_blacklisted(blacklist, peer):
 
 def load_config():
     config = dict(DEFAULT_CONFIG)
-    stored = read_json(CONFIG_FILE, {})
+    stored = db.kv_get(db.private(), 'kv_private', CONFIG_KEY, default={}) or {}
     if isinstance(stored, dict):
         config.update({key: stored[key] for key in DEFAULT_CONFIG if key in stored})
     return config
+
+
+def _save_raw(config):
+    with db.transaction(db.private()) as conn:
+        db.kv_set(conn, 'kv_private', CONFIG_KEY, config)
 
 
 def save_config(character_id, max_threads, default_context, blacklist_text, enabled=None):
@@ -91,7 +95,7 @@ def save_config(character_id, max_threads, default_context, blacklist_text, enab
               'default_context': (default_context or '').strip(),
               'blacklist': parse_blacklist(blacklist_text),
               'enabled': bool(existing.get('enabled')) if enabled is None else bool(enabled)}
-    write_json(CONFIG_FILE, config)
+    _save_raw(config)
     if run:
         run.wake.set()
     return config, None
@@ -99,10 +103,9 @@ def save_config(character_id, max_threads, default_context, blacklist_text, enab
 
 def set_enabled(value):
     """Меняет только флаг «включать разрозненный при старте авто» без остальных полей."""
-    with file_lock(CONFIG_FILE):
-        config = load_config()
-        config['enabled'] = bool(value)
-        write_json(CONFIG_FILE, config)
+    config = load_config()
+    config['enabled'] = bool(value)
+    _save_raw(config)
     return config
 
 
@@ -275,17 +278,15 @@ def _has_own_worker(chat_id):
 
 def _adopt_chat(chat_id, character_id, default_context):
     """Делает персонажа режима активным в чате и заполняет пустой контекст."""
-    with file_lock(settings_manager.CHAT_SETTINGS_FILE):
-        all_settings = settings_manager.load_chat_settings()
-        chat = all_settings.setdefault(chat_id, {})
+    def mutate(chat):
         specific = chat.setdefault('character_specifics', {}).setdefault(character_id, {})
         changed = chat.get('active_character_id') != character_id
         chat['active_character_id'] = character_id
         if default_context and not (specific.get('chat_context_prompt') or '').strip():
             specific['chat_context_prompt'] = default_context
             changed = True
-        if changed:
-            settings_manager.save_chat_settings(all_settings)
+        return changed
+    settings_manager.update_chat_settings_for(chat_id, mutate)
 
 
 def _next_wake(state, settings):

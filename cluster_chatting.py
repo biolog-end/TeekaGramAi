@@ -33,7 +33,7 @@ import model_fallbacks
 import settings_manager
 from gemini_utils import BASE_GEMENI_MODEL, build_generation_config, generate_chat_reply_original
 from instance_paths import private_path
-from shared_storage import file_lock, read_json, write_json
+import db
 from sticker_guard import generate_with_sticker_guard
 from auto_chat_cycle import (AutoChatDecision, AutoChatState, AutoTarget, SEND_ATTEMPTED,
                              register_chat as register_auto_chat,
@@ -362,9 +362,7 @@ def _save_dm_memory(character_id, group_id, dm_id, dm_name, history, model_name,
     if not ids:
         return False
     key = _memory_state_key(character_id, group_id, dm_id)
-    with file_lock(MEMORY_STATE_FILE):
-        state = read_json(MEMORY_STATE_FILE, {})
-        previous = state.get(key, {})
+    previous = db.kv_get(db.private(), 'cluster_memory', key, default={}) or {}
     signature = hashlib.sha256(_history_text(history).encode('utf-8')).hexdigest()
     if previous.get('last_history') == signature:
         return True
@@ -377,10 +375,9 @@ def _save_dm_memory(character_id, group_id, dm_id, dm_name, history, model_name,
     if error:
         progress('error', f'Память личного чата: {error}', level='error')
         return False
-    with file_lock(MEMORY_STATE_FILE):
-        state = read_json(MEMORY_STATE_FILE, {})
-        state[key] = {'entry': saved[0], 'anchor_id': ids[-1], 'last_history': signature}
-        write_json(MEMORY_STATE_FILE, state)
+    with db.transaction(db.private()) as conn:
+        db.kv_set(conn, 'cluster_memory', key,
+                  {'entry': saved[0], 'anchor_id': ids[-1], 'last_history': signature})
     progress('memory_done', f'Память личного чата с {dm_name} обновлена.')
     return True
 
@@ -408,13 +405,17 @@ def _ensure_dm_context(character_id, root_id, dm_id, root_name, dm_name, root_hi
     if error or not text or stop_event.is_set():
         progress('error', f'Не удалось создать контекст лички: {error or "пустой ответ"}', level='error')
         return ''
-    with file_lock(settings_manager.CHAT_SETTINGS_FILE):
-        all_settings = settings_manager.load_chat_settings()
-        specific = all_settings.setdefault(dm_id, {}).setdefault('character_specifics', {}).setdefault(character_id, {})
+    saved = {'text': ''}
+    def mutate(chat):
+        specific = chat.setdefault('character_specifics', {}).setdefault(character_id, {})
         if not specific.get('chat_context_prompt', '').strip():
             specific['chat_context_prompt'] = text.strip()
-            settings_manager.save_chat_settings(all_settings)
-        return specific['chat_context_prompt']
+            saved['text'] = specific['chat_context_prompt']
+            return True
+        saved['text'] = specific['chat_context_prompt']
+        return False
+    settings_manager.update_chat_settings_for(dm_id, mutate)
+    return saved['text']
 
 
 class BranchController:

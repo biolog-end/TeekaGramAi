@@ -122,17 +122,16 @@ def log_ban_to_memory(character_id, peer_name):
     бессмысленно.
     """
     import character_utils
-    from shared_storage import file_lock
 
-    with file_lock(character_utils.CHARACTERS_FILE):
-        characters = character_utils.load_characters()
-        character = characters.get(character_id)
-        if not character:
-            return
-        line = f'\n- {datetime.now():%Y-%m-%d %H:%M}, я заблокировал(а) {peer_name} в личке.'
+    line = f'\n- {datetime.now():%Y-%m-%d %H:%M}, я заблокировал(а) {peer_name} в личке.'
+
+    def mutate(character):
         character['memory_prompt'] = (character.get('memory_prompt', '') or '').rstrip() + line
-        if character_utils.save_characters(characters):
-            character_utils.publish_memory(character_id, character['memory_prompt'])
+        return True
+
+    saved_memory = character_utils.update_character(character_id, mutate)
+    if saved_memory is not None:
+        character_utils.publish_memory(character_id, saved_memory.get('memory_prompt', ''))
 
 
 def stop_auto_mode_for(chat_id):
@@ -147,11 +146,11 @@ def stop_auto_mode_for(chat_id):
 def ensure_character_in_dm(dm_chat_id, character_id):
     """Ставит персонажа активным в ЛС, если там ещё никого нет."""
     import settings_manager
-    from shared_storage import file_lock
 
-    with file_lock(settings_manager.CHAT_SETTINGS_FILE):
-        chats = settings_manager.load_chat_settings()
-        chat = chats.setdefault(dm_chat_id, {})
+    def mutate(chat):
         if not chat.get('active_character_id'):
             chat['active_character_id'] = character_id
-            settings_manager.save_chat_settings(chats)
+            return True
+        return False
+
+    settings_manager.update_chat_settings_for(dm_chat_id, mutate)

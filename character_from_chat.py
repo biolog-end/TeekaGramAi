@@ -455,22 +455,22 @@ def draft_character(chat_id, params):
     if not character_id:
         raise RuntimeError('Не удалось создать запись персонажа.')
 
-    characters = character_utils.load_characters()
-    character = characters[character_id]
-    character['personality_prompt'] = parsed['personality_prompt']
-    character['memory_prompt'] = parsed['memory_prompt']
-    character['enabled_sticker_packs'] = parsed['enabled_sticker_packs']
-    character['advanced_settings'] = dict(parsed['advanced_settings'])
-    if parsed['lexicon_rules']:
-        character['advanced_settings']['lexicon_rules'] = parsed['lexicon_rules']
-    character_utils.save_characters(characters)
+    def fill_character(record):
+        record['personality_prompt'] = parsed['personality_prompt']
+        record['memory_prompt'] = parsed['memory_prompt']
+        record['enabled_sticker_packs'] = parsed['enabled_sticker_packs']
+        record['advanced_settings'] = dict(parsed['advanced_settings'])
+        if parsed['lexicon_rules']:
+            record['advanced_settings']['lexicon_rules'] = parsed['lexicon_rules']
+        return True
+    character_utils.update_character(character_id, fill_character)
 
     if parsed['chat_context_prompt']:
-        chats = settings_manager.load_chat_settings()
-        chat = chats.setdefault(chat_id, {})
-        specifics = chat.setdefault('character_specifics', {}).setdefault(character_id, {})
-        specifics['chat_context_prompt'] = parsed['chat_context_prompt']
-        settings_manager.save_chat_settings(chats)
+        def write_context(chat):
+            specifics = chat.setdefault('character_specifics', {}).setdefault(character_id, {})
+            specifics['chat_context_prompt'] = parsed['chat_context_prompt']
+            return True
+        settings_manager.update_chat_settings_for(chat_id, write_context)
 
     warnings = [str(note) for note in (getattr(result, 'notes', []) or [])]
     return character_id, warnings

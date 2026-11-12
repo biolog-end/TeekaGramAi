@@ -1,21 +1,21 @@
 """Хранилище картинок: файлы кладёт пользователь в data/images/, мы их видим по имени.
 
 Устройство простое: имя файла (без расширения, в нижнем регистре) - codename, который
-модель пишет как image(codename). Описания живут в data/images.json и правятся в UI,
-чтобы не терялись при переименовании: ключ там - codename. Файлы новее json - они появятся
-автоматически при следующем чтении, лишние записи в json остаются на случай, если файл
-временно убрали.
+модель пишет как image(codename). Описания живут в таблице images в teeka_shared.db и
+правятся в UI, чтобы не терялись при переименовании: ключ там - codename. Файлы новее
+БД - они появятся автоматически при следующем чтении, лишние записи в БД остаются на
+случай, если файл временно убрали.
 """
 
-import json
 import logging
 import os
 import re
 import threading
-from shared_storage import locked, write_json
+
+import db
 
 IMAGES_DIR = 'data/images'
-IMAGES_JSON = 'data/images.json'
+IMAGES_JSON = 'images'   # back-compat alias (имя таблицы, не файл)
 ALLOWED_EXT = ('.jpg', '.jpeg', '.png', '.webp', '.gif')
 
 _lock = threading.RLock()
@@ -28,26 +28,16 @@ def _normalize(name):
 
 
 def _load_meta():
-    """Читает json с описаниями; None-safe для отсутствующего файла."""
-    if not os.path.exists(IMAGES_JSON):
-        return {}
+    """{codename: {description, filename}} из БД."""
     try:
-        with open(IMAGES_JSON, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, IOError) as e:
-        logging.warning(f"Не удалось прочитать {IMAGES_JSON}: {e}")
+        rows = db.shared().execute(
+            'SELECT codename, description, filename FROM images').fetchall()
+        return {row['codename']: {'description': row['description'] or '',
+                                  'filename': row['filename'] or ''}
+                for row in rows}
+    except Exception as e:
+        logging.warning('Не удалось прочитать описания картинок: %s', e)
         return {}
-
-
-def _save_meta(meta):
-    try:
-        os.makedirs(os.path.dirname(IMAGES_JSON), exist_ok=True)
-        write_json(IMAGES_JSON, meta)
-        return True
-    except IOError as e:
-        logging.error(f"Не удалось сохранить {IMAGES_JSON}: {e}")
-        return False
 
 
 def _scan_folder():
@@ -71,7 +61,7 @@ def list_images():
     """Список картинок для UI и промпта.
 
     Каждая запись - {codename, filename, description, exists}. Записи без файла на диске
-    попадают в список с exists=False, чтобы пользователь мог убрать их из json.
+    попадают в список с exists=False, чтобы пользователь мог убрать их из БД.
     """
     with _lock:
         meta = _load_meta()
@@ -112,18 +102,25 @@ def find_file(codename):
     return os.path.join(IMAGES_DIR, filename)
 
 
-@locked(lambda: IMAGES_JSON)
 def set_description(codename, description):
     """Правка описания из UI. Файл на диске трогать не надо."""
     codename = _normalize(codename)
     if not codename:
         return False
-    with _lock:
-        meta = _load_meta()
-        entry = meta.setdefault(codename, {})
-        entry['description'] = (description or '').strip()
-        entry.setdefault('filename', _scan_folder().get(codename, ''))
-        return _save_meta(meta)
+    filename = _scan_folder().get(codename, '')
+    description = (description or '').strip()
+    try:
+        with db.transaction(db.shared()) as conn:
+            conn.execute(
+                'INSERT INTO images (codename, description, filename) VALUES (?, ?, ?) '
+                'ON CONFLICT(codename) DO UPDATE SET description = excluded.description, '
+                'filename = COALESCE(NULLIF(excluded.filename, \'\'), images.filename)',
+                (codename, description, filename),
+            )
+        return True
+    except Exception as e:
+        logging.error('Не удалось сохранить описание картинки %s: %s', codename, e)
+        return False
 
 
 def prompt_text(enabled_codenames):

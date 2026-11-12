@@ -21,6 +21,7 @@ import bot_logic
 import character_utils
 import events
 import inline_buttons
+from tools._db_helper import DbTempMixin
 
 
 def callback(text, data=b'x', password=False):
@@ -40,16 +41,10 @@ PROPOSAL = markup([callback('Согласиться', b'yes'), callback('Отк�
                   [url('Правила')])
 
 
-class TempLogMixin:
+class TempLogMixin(DbTempMixin):
     def setUp(self):
-        self._dir = _tempfile.TemporaryDirectory()
-        self._file = patch.object(inline_buttons, 'FILE', _os.path.join(self._dir.name, 'b.json'))
-        self._file.start()
+        super().setUp()
         inline_buttons._changed.clear()
-
-    def tearDown(self):
-        self._file.stop()
-        self._dir.cleanup()
 
 
 class HistoryBlockTests(TempLogMixin, unittest.TestCase):

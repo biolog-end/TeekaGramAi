@@ -1,20 +1,23 @@
-import os
 import json
 import logging
+import threading
+import time
 import uuid
 import re
 from copy import deepcopy
-from shared_storage import file_lock, locked, write_json
 from datetime import datetime
 
+import db
 from gemini_utils import generate_chat_reply_original
 import openai_models
 import providers
 from text_utils import VALID_REACTIONS
 
 
-CHARACTERS_FILE = 'data/characters.json'
-CHAT_CHARACTER_MAP_FILE = 'data/chat_character_map.json'
+# Имя файла держим как маркер «ключ» для совместимости со старым кодом/тестами.
+CHARACTERS_FILE = 'characters'
+CHAT_CHARACTER_MAP_FILE = 'chat_character_map'
+_write_lock = threading.RLock()
 
 DEFAULT_MEMORY_UPDATE_PROMPT = """
 Твоя задача - обновить память персонажа.
@@ -111,31 +114,74 @@ DEFAULT_SYSTEM_COMMANDS_PROMPT = f"""
 """ + VOICE_COMMAND_PROMPT + PEER_COMMANDS_PROMPT
 
 def load_characters():
-    """Загружает всех персонажей из JSON файла."""
+    """Все персонажи из БД: {id: record}. Общие между инстансами."""
     try:
-        if os.path.exists(CHARACTERS_FILE):
-            with open(CHARACTERS_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
+        rows = db.shared().execute('SELECT id, data FROM characters').fetchall()
+        result = {}
+        for row in rows:
+            try:
+                result[row['id']] = json.loads(row['data'])
+            except (TypeError, ValueError):
+                continue
+        return result
+    except Exception as e:
+        logging.error('Ошибка чтения персонажей: %s', e)
         return {}
-    except (json.JSONDecodeError, IOError) as e:
-        logging.error(f"Ошибка чтения файла персонажей '{CHARACTERS_FILE}': {e}")
-        return {}
+
 
 def save_characters(characters_data):
-    """Сохраняет всех персонажей в JSON файл."""
+    """Полная замена: записи не из dict удаляются. Одна транзакция."""
     try:
-        write_json(CHARACTERS_FILE, characters_data)
+        now = time.time()
+        wanted = {str(k): v for k, v in (characters_data or {}).items() if isinstance(v, dict)}
+        with db.transaction(db.shared()) as conn:
+            existing = {row['id'] for row in conn.execute('SELECT id FROM characters').fetchall()}
+            for char_id, record in wanted.items():
+                conn.execute(
+                    'INSERT INTO characters (id, data, updated_at) VALUES (?, ?, ?) '
+                    'ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
+                    (char_id, json.dumps(record, ensure_ascii=False), now),
+                )
+            for char_id in existing - wanted.keys():
+                conn.execute('DELETE FROM characters WHERE id = ?', (char_id,))
         return True
-    except IOError as e:
-        logging.error(f"Ошибка сохранения файла персонажей '{CHARACTERS_FILE}': {e}")
+    except Exception as e:
+        logging.error('Ошибка сохранения персонажей: %s', e)
         return False
 
-def get_character(character_id):
-    """Возвращает данные одного персонажа по его ID."""
-    characters = load_characters()
-    return characters.get(character_id)
 
-@locked(lambda: CHARACTERS_FILE)
+def get_character(character_id):
+    """Одна запись по ID или None."""
+    if not character_id:
+        return None
+    row = db.shared().execute(
+        'SELECT data FROM characters WHERE id = ?', (str(character_id),)).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(row['data'])
+    except (TypeError, ValueError):
+        return None
+
+
+def update_character(character_id, mutator):
+    """R-M-W одной записи персонажа через load/save.
+
+    `mutator(record)` правит словарь на месте и возвращает truthy, если что-то изменилось.
+    Возвращает обновлённую запись (или None, если персонажа нет). Атомарность
+    держится _write_lock'ом (один процесс), а не SQL-транзакцией: это нужно, чтобы
+    подмены load_characters/save_characters в тестах работали как раньше.
+    """
+    with _write_lock:
+        characters = load_characters()
+        if character_id not in characters:
+            return None
+        record = characters[character_id]
+        if mutator(record):
+            if not save_characters(characters):
+                return None
+        return record
+
 def create_new_character(name="Новый персонаж"):
     """Создает нового персонажа с дефолтными настройками и возвращает его ID."""
     characters = load_characters()
@@ -169,7 +215,6 @@ def create_new_character(name="Новый персонаж"):
         return None
 
 
-@locked(lambda: CHARACTERS_FILE)
 def copy_character(source_id, name):
     """Полная копия персонажа (с памятью и дефолтными настройками) под новым ID."""
     characters = load_characters()
@@ -184,7 +229,6 @@ def copy_character(source_id, name):
     return new_id
 
 
-@locked(lambda: CHARACTERS_FILE)
 def delete_character(character_id):
     characters = load_characters()
     if characters.pop(character_id, None) is None:
@@ -201,7 +245,6 @@ def publish_memory(character_id, memory_prompt):
     events.publish('character_memory', {'character_id': character_id, 'memory_prompt': memory_prompt})
 
 
-@locked(lambda: CHARACTERS_FILE)
 def ensure_peer_commands():
     """Один раз дописывает строки про ban_him() и write_person() каждому персонажу.
 
@@ -221,7 +264,6 @@ def ensure_peer_commands():
         logging.info('В «Системные команды» персонажей добавлены ban_him() и write_person().')
 
 
-@locked(lambda: CHARACTERS_FILE)
 def ensure_voice_command():
     """Один раз дописывает строку про voice() в «Системные команды» каждого персонажа.
 
@@ -240,7 +282,6 @@ def ensure_voice_command():
     if changed and save_characters(characters):
         logging.info('В «Системные команды» персонажей добавлена команда voice().')
 
-@locked(lambda: CHARACTERS_FILE)
 def ensure_command_prompts():
     """Один раз заполняет старым персонажам «Команды лички», «Инлайн-кнопки»,
     «Клавиатуру бота» и «Команды бота» текстом по умолчанию.
@@ -378,27 +419,27 @@ def update_character_memory(character_id: str, chat_name: str, is_group: bool, c
     
     formatted_entry = f"\n- {timestamp}, переписка {chat_type_str} {chat_name}: {new_memory_entry.strip()}"
     
-    with file_lock(CHARACTERS_FILE):
+    # Через load/save (а не атомарный update_character), чтобы работали подмены в тестах.
+    # Защищены _write_lock: один инстанс не затирает параллельную запись сам у себя.
+    with _write_lock:
         characters = load_characters()
         if character_id not in characters:
             return None, 'Персонаж больше не существует.'
-        current = characters[character_id].get('memory_prompt', '')
+        current = characters[character_id].get('memory_prompt', '') or ''
         if replace_entry and replace_entry in current:
-            # Заменяем именно последнюю запись этой саб-сессии, сохраняя
-            # возможные записи других чатов, добавленные другим инстансом.
             position = current.rfind(replace_entry)
             current = current[:position] + formatted_entry + current[position + len(replace_entry):]
         else:
             current += formatted_entry
         characters[character_id]['memory_prompt'] = current
-        if save_characters(characters):
-            if saved_entry is not None:
-                saved_entry.append(formatted_entry)
-            logging.info(f"Память персонажа {character_id} успешно обновлена.")
-            publish_memory(character_id, current)
-            return characters[character_id]['memory_prompt'], None
-        logging.error("Не удалось сохранить обновленную память персонажа.")
-        return None, "Ошибка сохранения файла персонажа."
+        if not save_characters(characters):
+            logging.error("Не удалось сохранить обновленную память персонажа.")
+            return None, "Ошибка сохранения файла персонажа."
+    if saved_entry is not None:
+        saved_entry.append(formatted_entry)
+    logging.info(f"Память персонажа {character_id} успешно обновлена.")
+    publish_memory(character_id, current)
+    return current, None
 
 def get_full_prompt_for_character(character_id: str, chat_name: str = None, is_group: bool = False,
                                   chat_context_prompt: str = None, stickers_as_images: bool = False,

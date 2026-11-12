@@ -18,6 +18,7 @@ import bot_logic
 import bot_menu
 import character_utils
 import telegram_utils
+from tools._db_helper import DbTempMixin
 
 BOT_ID, ME = 777, 1
 
@@ -49,12 +50,9 @@ def set_keyboard(chat_id, markup):
     bot_menu._keyboards[chat_id] = {**bot_menu.keyboard_state(markup), 'newest': 0}
 
 
-class TempFileCase(unittest.TestCase):
+class TempFileCase(DbTempMixin, unittest.TestCase):
     def setUp(self):
-        self.dir = _tempfile.mkdtemp(prefix='teeka_menu_')
-        patcher = patch.object(bot_menu, 'FILE', os.path.join(self.dir, 'keyboard_presses.json'))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        super().setUp()
         bot_menu._keyboards.clear()
         bot_menu._commands.clear()
 

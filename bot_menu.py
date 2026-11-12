@@ -9,17 +9,14 @@
 Текущая клавиатура и команды кэшируются здесь при каждом чтении истории
 (`refresh` из get_formatted_history) - промпт и разбор ответа берут их отсюда.
 """
-import json
 import logging
-import os
 import re
 import threading
 import time
 
-from instance_paths import private_path
+import db
 from reply_protocol import normalize_hint
 
-FILE = private_path('keyboard_presses.json')
 PRESSES_PER_CHAT = 200
 COMMANDS_TTL_S = 1800
 # Клавиатуру бот мог прислать давно (на /start): если в окне истории её нет, смотрим глубже.
@@ -37,39 +34,27 @@ _commands = {}
 
 # ---------------------------------------------------------------- журнал нажатий
 
-def _load():
-    try:
-        with open(FILE, encoding='utf-8') as stream:
-            data = json.load(stream)
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        logging.warning('Не удалось прочитать журнал нажатий клавиатуры бота.')
-        return {}
-
-
-def _save(data):
-    os.makedirs(os.path.dirname(FILE), exist_ok=True)
-    temp = FILE + '.tmp'
-    with open(temp, 'w', encoding='utf-8') as stream:
-        json.dump(data, stream, ensure_ascii=False)
-    os.replace(temp, FILE)
-
-
 def remember_press(chat_id, message_id, text):
+    """Пишет нажатие в журнал и обрезает хвост до PRESSES_PER_CHAT записей."""
     with _lock:
-        data = _load()
-        chat = data.setdefault(str(chat_id), {})
-        chat[str(message_id)] = {'text': text, 'at': time.time()}
-        for old in sorted(chat, key=int)[:-PRESSES_PER_CHAT]:
-            del chat[old]
-        _save(data)
+        with db.transaction(db.private()) as conn:
+            conn.execute(
+                'INSERT INTO keyboard_presses (chat_id, message_id, text) VALUES (?, ?, ?) '
+                'ON CONFLICT(chat_id, message_id) DO UPDATE SET text = excluded.text',
+                (int(chat_id), int(message_id), str(text)))
+            # Чистим хвост, оставляем свежие PRESSES_PER_CHAT.
+            conn.execute(
+                'DELETE FROM keyboard_presses WHERE chat_id = ? AND message_id NOT IN '
+                '(SELECT message_id FROM keyboard_presses WHERE chat_id = ? '
+                'ORDER BY message_id DESC LIMIT ?)',
+                (int(chat_id), int(chat_id), PRESSES_PER_CHAT))
 
 
 def presses_for_chat(chat_id):
-    with _lock:
-        return dict(_load().get(str(chat_id), {}))
+    rows = db.private().execute(
+        'SELECT message_id, text FROM keyboard_presses WHERE chat_id = ?',
+        (int(chat_id),)).fetchall()
+    return {str(row['message_id']): {'text': row['text']} for row in rows}
 
 
 def history_text(message_id, presses):

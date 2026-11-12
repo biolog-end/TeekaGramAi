@@ -161,11 +161,17 @@ class SpecialTurnTests(unittest.TestCase):
 
 class SchedulerTests(unittest.TestCase):
     def setUp(self):
-        self.path = _os.path.join(_tempfile.mkdtemp(prefix='teeka_sched_'), 'scheduled.json')
+        import db
+        self._db_dir = _tempfile.mkdtemp(prefix='teeka_sched_')
+        db._reset_for_tests(_os.path.join(self._db_dir, 'shared.db'),
+                            _os.path.join(self._db_dir, 'private.db'))
+        db.ensure_schema()
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        self.addCleanup(lambda: db._reset_for_tests(
+            _os.path.join(self._db_dir, 'shared.db'),
+            _os.path.join(self._db_dir, 'private.db')))
         enter = self.stack.enter_context
-        enter(patch.object(scheduled_sends, '_path', return_value=self.path))
         enter(patch.object(events, 'publish'))
         enter(patch.object(settings_manager, 'get_chat_settings',
                            return_value={'active_character_id': 'c'}))

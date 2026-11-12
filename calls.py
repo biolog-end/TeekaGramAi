@@ -1031,42 +1031,37 @@ def _log_to_character_memory(session):
     if not character_id:
         return
     import character_utils
-    from shared_storage import file_lock
-    with file_lock(character_utils.CHARACTERS_FILE):
-        _append_call_memory(session, character_utils, character_id)
-
-
-def _append_call_memory(session, character_utils, character_id):
-    characters = character_utils.load_characters()
-    character = characters.get(character_id)
-    if not character:
-        return
-    character_name = (character.get('name') or '').strip() or 'ты'
     peer = session.peer_name.strip() or f'ID {session.chat_id}'
     with_transcript = bool(session.settings.get('calls_memory_transcript', True))
-    highlights = []
-    if with_transcript:
-        for row in session._transcript:
-            text = (row.get('text') or '').strip()
-            if text:
-                speaker = character_name if row.get('role') == 'assistant' else peer
-                highlights.append(f'{speaker}: {text}')
-        user_lines = sum(1 for row in session._transcript if row.get('role') == 'user'
-                         and (row.get('text') or '').strip())
-        if user_lines < 1 or len(highlights) < 2:
-            logging.info(f'[calls] {session.chat_id}: разговор пустой '
-                         f'({len(highlights)} реплик), в память не пишем.')
-            return
     duration = int(session.ended_at - session.started_at) if session.ended_at else 0
     minutes, seconds = divmod(duration, 60)
     duration_text = f'{minutes}:{seconds:02d}' if minutes else f'{seconds} с'
     date_text = datetime.fromtimestamp(session.started_at).strftime('%Y-%m-%d %H:%M')
     direction = 'ты позвонил' if session.direction == 'outgoing' else 'тебе позвонил(а)'
     header = f'[{date_text} 📞 звонок {duration_text}, {direction} {peer}]'
-    if highlights:
-        line = '\n' + header + ': ' + '; '.join(highlights[-6:])
-    else:
-        line = '\n' + header
-    character['memory_prompt'] = (character.get('memory_prompt', '') or '').rstrip() + line
-    if character_utils.save_characters(characters):
-        character_utils.publish_memory(character_id, character['memory_prompt'])
+
+    def mutate(record):
+        character_name = (record.get('name') or '').strip() or 'ты'
+        highlights = []
+        if with_transcript:
+            for row in session._transcript:
+                text = (row.get('text') or '').strip()
+                if text:
+                    speaker = character_name if row.get('role') == 'assistant' else peer
+                    highlights.append(f'{speaker}: {text}')
+            user_lines = sum(1 for row in session._transcript if row.get('role') == 'user'
+                             and (row.get('text') or '').strip())
+            if user_lines < 1 or len(highlights) < 2:
+                logging.info(f'[calls] {session.chat_id}: разговор пустой '
+                             f'({len(highlights)} реплик), в память не пишем.')
+                return False
+        if highlights:
+            line = '\n' + header + ': ' + '; '.join(highlights[-6:])
+        else:
+            line = '\n' + header
+        record['memory_prompt'] = (record.get('memory_prompt', '') or '').rstrip() + line
+        return True
+
+    updated = character_utils.update_character(character_id, mutate)
+    if updated is not None:
+        character_utils.publish_memory(character_id, updated.get('memory_prompt', ''))

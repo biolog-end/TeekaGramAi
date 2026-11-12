@@ -1,7 +1,6 @@
-config.py
-
 generation_log.txt
-zmain_back.py
+
+_archive/
 
 data/*
 media_cache/*

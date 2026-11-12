@@ -20,17 +20,34 @@ from flask import Flask
 from dotenv import load_dotenv
 load_dotenv()
 if os.getenv('TEEKA_INSTANCE_ID', 'main') != 'main':
-    _profiles_file = Path(__file__).resolve().parent / 'data' / 'instances.json'
-    if _profiles_file.exists():
-        with open(_profiles_file, encoding='utf-8') as _profiles_stream:
-            _profile = next((row for row in json.load(_profiles_stream).get('instances', [])
-                             if row['id'] == os.environ['TEEKA_INSTANCE_ID']), None)
-        if _profile: os.environ['INSTANCE_NUMBER'] = str(_profile['number'])
+    # Профиль инстанса лежит в общей БД, миграцию для него уже прогнал основной процесс.
+    import sqlite3 as _sqlite3
+    _shared_db = Path(__file__).resolve().parent / 'data' / 'teeka_shared.db'
+    if _shared_db.exists():
+        try:
+            _conn = _sqlite3.connect(str(_shared_db), timeout=5, isolation_level=None)
+            _conn.row_factory = _sqlite3.Row
+            _row = _conn.execute(
+                "SELECT data FROM instances WHERE id = ?",
+                (os.environ['TEEKA_INSTANCE_ID'],)).fetchone()
+            _conn.close()
+            if _row:
+                _profile = json.loads(_row['data'])
+                if _profile.get('number') is not None:
+                    os.environ['INSTANCE_NUMBER'] = str(_profile['number'])
+        except Exception:
+            pass
 from colorama import Fore, Style, init
 from werkzeug.routing import BaseConverter
 import gemini_budget
 
 from app_state import telegram_ready_event
+import db
+# Создаём БД и мигрируем JSON ДО всего остального: settings_manager, character_utils,
+# sticker_store и т.д. при импорте не трогают данные, но при первом вызове - трогают.
+db.ensure_schema()
+db.migrate_from_json()
+
 from settings_manager import load_global_settings, load_accounts
 from bot_logic import start_telegram_thread, stop_telegram_thread
 import telegram_utils
@@ -49,8 +66,8 @@ INSTANCE_NUMBER = int(os.getenv('INSTANCE_NUMBER', 1))
 TELAGRAMM_API_ID = os.getenv('TELAGRAMM_API_ID')
 TELAGRAMM_API_HASH = os.getenv('TELAGRAMM_API_HASH')
 
-ACCOUNTS_JSON_FILE = 'data/accounts.json'
-LAST_ACCOUNT_FILE = 'data/last_account.txt'
+ACCOUNTS_JSON_FILE = 'БД аккаунтов'   # только для текста в консоли
+LAST_ACCOUNT_FILE = 'data/last_account.txt'   # плоский файл, 18 байт - не стоит таблицы
 DEFAULT_SESSION_NAME = 'kadzu'
 
 

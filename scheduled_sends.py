@@ -22,11 +22,12 @@ import threading
 import time
 import uuid
 
+import json
+
 import auto_control
+import db
 import events
 import scattered_chatting
-from instance_paths import private_path
-from shared_storage import file_lock, read_json, write_json
 
 # Задача, просроченная сильнее этого (приложение было выключено или Telegram
 # не подключён), не отправляется: сообщение не к месту спустя часы.
@@ -49,18 +50,46 @@ _thread = None
 _stop = threading.Event()
 
 
-def _path():
-    return private_path('scheduled_sends.json')
-
-
 def _load():
-    data = read_json(_path(), {}) or {}
-    tasks = data.get('tasks') if isinstance(data, dict) else None
-    return [task for task in tasks or [] if isinstance(task, dict) and task.get('id')]
+    rows = db.private().execute(
+        'SELECT data FROM scheduled_tasks ORDER BY created_at').fetchall()
+    tasks = []
+    for row in rows:
+        try:
+            task = json.loads(row['data'])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(task, dict) and task.get('id'):
+            tasks.append(task)
+    return tasks
 
 
-def _save(tasks):
-    write_json(_path(), {'tasks': tasks})
+def _due_at(task):
+    """Для индекса (status, due_at): run_at для pending/sending, leave_at для auto/leaving."""
+    status = task.get('status')
+    if status in ('auto', 'leaving'):
+        return float(task.get('leave_at') or 0) or None
+    return float(task.get('run_at') or 0) or None
+
+
+def _upsert(task):
+    """Пишет одну задачу; поля status/due_at/chat_id дублируются в колонки для фильтров."""
+    with db.transaction(db.private()) as conn:
+        conn.execute(
+            'INSERT INTO scheduled_tasks (id, chat_id, kind, status, due_at, data, created_at) '
+            'VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET '
+            'chat_id = excluded.chat_id, kind = excluded.kind, status = excluded.status, '
+            'due_at = excluded.due_at, data = excluded.data',
+            (str(task['id']), int(task.get('chat_id') or 0),
+             str(task.get('kind') or 'send'), str(task.get('status') or 'pending'),
+             _due_at(task), json.dumps(task, ensure_ascii=False),
+             float(task.get('created_at') or time.time())),
+        )
+
+
+def _delete_row(task_id):
+    with db.transaction(db.private()) as conn:
+        conn.execute('DELETE FROM scheduled_tasks WHERE id = ?', (str(task_id),))
 
 
 def _publish(task, removed=False):
@@ -70,13 +99,21 @@ def _publish(task, removed=False):
 
 def _update(task_id, **fields):
     """Меняет поля задачи и сообщает вкладкам. Возвращает новую копию или None."""
-    with _lock, file_lock(_path()):
-        tasks = _load()
-        task = next((item for item in tasks if item['id'] == task_id), None)
-        if task is None:
+    with _lock, db.transaction(db.private()) as conn:
+        row = conn.execute('SELECT data FROM scheduled_tasks WHERE id = ?',
+                           (str(task_id),)).fetchone()
+        if row is None:
+            return None
+        try:
+            task = json.loads(row['data'])
+        except (TypeError, ValueError):
             return None
         task.update(fields, updated_at=time.time())
-        _save(tasks)
+        conn.execute(
+            'UPDATE scheduled_tasks SET status = ?, due_at = ?, data = ? WHERE id = ?',
+            (str(task.get('status') or 'pending'), _due_at(task),
+             json.dumps(task, ensure_ascii=False), str(task_id)),
+        )
         task = dict(task)
     _publish(task)
     return task
@@ -228,12 +265,20 @@ def _character_error(chat_id):
 
 def _store(task, now):
     """Сохраняет новую задачу, заодно выбрасывая давно завершённые."""
-    with _lock, file_lock(_path()):
-        tasks = [item for item in _load()
-                 if item.get('status') in ACTIVE_STATUSES
-                 or now - (item.get('updated_at') or 0) < KEEP_FINISHED_S]
-        tasks.append(task)
-        _save(tasks)
+    with _lock:
+        _upsert(task)
+        # Чистим старьё: завершённые задачи старше KEEP_FINISHED_S.
+        cutoff = now - KEEP_FINISHED_S
+        with db.transaction(db.private()) as conn:
+            for row in conn.execute(
+                    'SELECT id, data FROM scheduled_tasks WHERE status NOT IN '
+                    "('pending','sending','auto','leaving')").fetchall():
+                try:
+                    old = json.loads(row['data'])
+                except (TypeError, ValueError):
+                    continue
+                if float(old.get('updated_at') or 0) < cutoff:
+                    conn.execute('DELETE FROM scheduled_tasks WHERE id = ?', (row['id'],))
     _publish(task)
     return dict(task)
 
@@ -258,15 +303,14 @@ def cancel(chat_id, task_id):
 
 def delete(chat_id, task_id):
     """Удаляет задачу из списка; ожидающая задача при этом отменяется."""
-    with _lock, file_lock(_path()):
-        tasks = _load()
-        task = next((item for item in tasks
+    with _lock:
+        task = next((item for item in _load()
                      if item['id'] == task_id and item.get('chat_id') == chat_id), None)
         if task is None:
             return 'Задача не найдена.', None
         if task.get('status') in RUNNING_STATUSES or task_id in _running:
             return 'Задача выполняется, удалить её можно после завершения.', None
-        _save([item for item in tasks if item['id'] != task_id])
+        _delete_row(task_id)
     _publish(task, removed=True)
     return None, task
 

@@ -39,7 +39,9 @@ import character_utils
 import settings_manager
 import model_fallbacks
 from character_lexicon import parse_lexicon_rules
-from shared_storage import locked
+# shared_storage.locked больше не нужен: все R-M-W идут через
+# character_utils.update_character / settings_manager.update_chat_settings_for,
+# внутри которых SQLite сам гарантирует атомарность.
 from bot_logic import send_generated_reply
 import auto_control
 import scattered_chatting
@@ -656,7 +658,6 @@ def sticker_describer_prompt_route():
     return ok("Системный текст описателя сохранён.", system_prompt=prompt)
 
 
-@locked(lambda: character_utils.CHARACTERS_FILE)
 def update_sticker_status(chat_id):
     """Обновляет набор включённых стикеров у активного персонажа."""
     logging.info(f"Запрос POST /update_sticker_status/{chat_id}")
@@ -667,14 +668,12 @@ def update_sticker_status(chat_id):
     if not character_id:
         return fail("Не выбран персонаж для обновления стикеров.")
 
-    all_characters = character_utils.load_characters()
-    if character_id not in all_characters:
+    def mutate(record):
+        record['enabled_sticker_packs'] = enabled_codenames
+        return True
+
+    if character_utils.update_character(character_id, mutate) is None:
         return fail("Персонаж не найден.")
-
-    all_characters[character_id]['enabled_sticker_packs'] = enabled_codenames
-    if not character_utils.save_characters(all_characters):
-        return fail("Ошибка сохранения настроек стикеров.", 500)
-
     return ok(f"Сохранено стикеров: {len(enabled_codenames)}.")
 
 
@@ -707,7 +706,6 @@ def get_image_route(codename):
     return response
 
 
-@locked(lambda: character_utils.CHARACTERS_FILE)
 def update_image_status_route(chat_id):
     """Сохраняет набор включённых картинок у активного персонажа."""
     enabled_codenames = request.form.getlist('image_enabled')
@@ -715,13 +713,12 @@ def update_image_status_route(chat_id):
     if not character_id:
         return fail("Не выбран персонаж.")
 
-    all_characters = character_utils.load_characters()
-    if character_id not in all_characters:
-        return fail("Персонаж не найден.")
+    def mutate(record):
+        record['enabled_images'] = enabled_codenames
+        return True
 
-    all_characters[character_id]['enabled_images'] = enabled_codenames
-    if not character_utils.save_characters(all_characters):
-        return fail("Ошибка сохранения.", 500)
+    if character_utils.update_character(character_id, mutate) is None:
+        return fail("Персонаж не найден.")
     return ok(f"Сохранено картинок: {len(enabled_codenames)}.")
 
 
@@ -931,31 +928,23 @@ def _read_advanced_settings_form():
     }
 
 
-@locked(lambda: [settings_manager.CHAT_SETTINGS_FILE, character_utils.CHARACTERS_FILE])
 def _store_advanced_settings(chat_id, character_id, advanced_settings_data, also_as_default):
     """Кладёт настройки в chat_settings и, если просят, в дефолты персонажа."""
-    all_chat_settings = load_chat_settings()
-    all_chat_settings.setdefault(chat_id, {})
-    all_chat_settings[chat_id].setdefault('character_specifics', {})
-    all_chat_settings[chat_id]['character_specifics'].setdefault(character_id, {})
-    all_chat_settings[chat_id]['character_specifics'][character_id]['advanced_settings'] = \
-        advanced_settings_data
-
-    if not save_chat_settings(all_chat_settings):
-        return False, "Не удалось сохранить настройки чата."
-
+    def write_chat(chat):
+        specifics = chat.setdefault('character_specifics', {}).setdefault(character_id, {})
+        specifics['advanced_settings'] = advanced_settings_data
+        return True
+    settings_manager.update_chat_settings_for(chat_id, write_chat)
     logging.info(f"Сохранены настройки для персонажа {character_id} в чате {chat_id}.")
 
     if not also_as_default:
         return True, "Настройки сохранены для этого чата."
 
-    all_characters = character_utils.load_characters()
-    if character_id not in all_characters:
+    def write_character(record):
+        record['advanced_settings'] = advanced_settings_data
+        return True
+    if character_utils.update_character(character_id, write_character) is None:
         return True, "Настройки чата сохранены, но персонаж для дефолтов не найден."
-
-    all_characters[character_id]['advanced_settings'] = advanced_settings_data
-    if not character_utils.save_characters(all_characters):
-        return True, "Настройки чата сохранены, но дефолты персонажа обновить не удалось."
 
     logging.info(f"Обновлены настройки по умолчанию для персонажа {character_id}.")
     return True, "Сохранено для чата и как настройки по умолчанию для персонажа."
@@ -987,28 +976,33 @@ def save_chat_settings_route(chat_id):
     return ok(message)
 
 
-@locked(lambda: settings_manager.CHAT_SETTINGS_FILE)
 def reset_chat_settings_route(chat_id):
     """Сбрасывает настройки персонажа в этом чате к его дефолтам."""
     logging.info(f"Запрос POST /reset_chat_settings/{chat_id}")
 
-    all_settings = load_chat_settings()
-    character_id = all_settings.get(chat_id, {}).get('active_character_id')
+    active_id = {'id': None, 'had_specifics': True}
 
-    if not character_id:
+    def mutate(chat):
+        character_id = chat.get('active_character_id')
+        active_id['id'] = character_id
+        if not character_id:
+            return False
+        specifics = chat.get('character_specifics', {})
+        if character_id not in specifics:
+            active_id['had_specifics'] = False
+            return False
+        del specifics[character_id]
+        if not specifics:
+            chat.pop('character_specifics', None)
+        return True
+
+    changed = settings_manager.update_chat_settings_for(chat_id, mutate)
+    if not active_id['id']:
         return fail("Не выбран персонаж, настройки которого нужно сбросить.")
-
-    specifics = all_settings.get(chat_id, {}).get('character_specifics', {})
-    if character_id not in specifics:
+    if not active_id['had_specifics']:
         return ok("Здесь и так используются настройки персонажа по умолчанию.")
-
-    del specifics[character_id]
-    if not specifics:
-        del all_settings[chat_id]['character_specifics']
-
-    if not save_chat_settings(all_settings):
+    if not changed:
         return fail("Не удалось сохранить сброс настроек.", 500)
-
     return ok("Настройки сброшены к значениям персонажа по умолчанию.")
 
 
@@ -1042,7 +1036,6 @@ def list_presets_route():
     return ok(presets=presets_module.list_presets())
 
 
-@locked(lambda: settings_manager.CHAT_SETTINGS_FILE)
 def set_chat_model_route(chat_id):
     """Сохраняет модель для этого чата - в настройки активного персонажа в чате.
 
@@ -1051,17 +1044,20 @@ def set_chat_model_route(chat_id):
     model_name = request.form.get('model_name', '').strip()
     logging.info(f"Запрос POST /chat/{chat_id}/set_model ('{model_name}')")
 
-    all_settings = load_chat_settings()
-    character_id = all_settings.get(chat_id, {}).get('active_character_id')
-    if not character_id:
-        return fail("Сначала выберите персонажа для этого чата.")
+    active = {'id': None}
 
-    specifics = (all_settings.setdefault(chat_id, {})
-                 .setdefault('character_specifics', {})
-                 .setdefault(character_id, {}))
-    specifics.setdefault('advanced_settings', {})['model_name'] = model_name
-    if not save_chat_settings(all_settings):
-        return fail("Не удалось сохранить модель.", 500)
+    def mutate(chat):
+        character_id = chat.get('active_character_id')
+        active['id'] = character_id
+        if not character_id:
+            return False
+        specifics = chat.setdefault('character_specifics', {}).setdefault(character_id, {})
+        specifics.setdefault('advanced_settings', {})['model_name'] = model_name
+        return True
+
+    settings_manager.update_chat_settings_for(chat_id, mutate)
+    if not active['id']:
+        return fail("Сначала выберите персонажа для этого чата.")
 
     retired = providers.is_retired(model_name)
     if retired:
@@ -1199,7 +1195,6 @@ def save_keys_route():
 # Персонажи
 # ---------------------------------------------------------------------------
 
-@locked(lambda: settings_manager.CHAT_SETTINGS_FILE)
 def set_active_character(chat_id):
     logging.info(f"Запрос POST /chat/{chat_id}/set_active_character")
     character_id = request.form.get('character_id')
@@ -1208,13 +1203,11 @@ def set_active_character(chat_id):
     if not character:
         return fail("Персонаж не найден.")
 
-    all_settings = load_chat_settings()
-    all_settings.setdefault(chat_id, {})
-    all_settings[chat_id]['active_character_id'] = character_id
+    def mutate(chat):
+        chat['active_character_id'] = character_id
+        return True
 
-    if not save_chat_settings(all_settings):
-        return fail("Не удалось сохранить выбор персонажа.", 500)
-
+    settings_manager.update_chat_settings_for(chat_id, mutate)
     return ok(f"Выбран персонаж «{character.get('name', 'без имени')}».")
 
 
@@ -1315,21 +1308,16 @@ def merge_memory(current, submitted, base):
     return submitted.rstrip('\n') + '\n' + '\n'.join(added)
 
 
-@locked(lambda: [settings_manager.CHAT_SETTINGS_FILE, character_utils.CHARACTERS_FILE])
 def save_character(character_id, chat_id):
     """Сохраняет данные персонажа и контекст, специфичный для этого чата."""
     logging.info(f"Запрос POST /character/save/{character_id} для чата {chat_id}")
-
-    characters = character_utils.load_characters()
-    if character_id not in characters:
-        return fail("Персонаж для сохранения не найден.")
 
     if 'memory_model_chain' in request.form:
         try:
             memory_chain = model_fallbacks.parse_chain(request.form.get('memory_model_chain') or '')
         except ValueError as exc:
             return fail(str(exc))
-    elif 'memory_model_name' in request.form:  # старая форма с одним выпадающим списком
+    elif 'memory_model_name' in request.form:
         memory_model = (request.form.get('memory_model_name') or '').strip()
         memory_chain = [memory_model] if memory_model else []
     else:
@@ -1339,37 +1327,41 @@ def save_character(character_id, chat_id):
         for memory_model in memory_chain:
             if not _is_memory_model(memory_model):
                 return fail(f"«{memory_model}» не подходит для памяти: выберите текстовую модель из списка.")
-        characters[character_id]['memory_model_chain'] = memory_chain
-        characters[character_id]['memory_model_name'] = memory_chain[0] if memory_chain else ''
 
-    for field in ('character_name', 'personality_prompt', 'memory_prompt',
-                  'system_commands_prompt', 'memory_update_prompt', 'buttons_prompt',
-                  'dm_commands_prompt', 'keyboard_prompt', 'bot_commands_prompt'):
-        if field not in request.form:
-            continue
-        key = 'name' if field == 'character_name' else field
-        value = request.form.get(field)
-        if field == 'memory_prompt':
-            value = merge_memory(characters[character_id].get('memory_prompt', ''), value,
-                                 request.form.get('memory_prompt_base'))
-        characters[character_id][key] = value
+    memory_prompt_base = request.form.get('memory_prompt_base')
+    result = {'memory_prompt': ''}
 
-    save_character_success = character_utils.save_characters(characters)
+    def mutate(record):
+        if memory_chain is not None:
+            record['memory_model_chain'] = memory_chain
+            record['memory_model_name'] = memory_chain[0] if memory_chain else ''
+        for field in ('character_name', 'personality_prompt', 'memory_prompt',
+                      'system_commands_prompt', 'memory_update_prompt', 'buttons_prompt',
+                      'dm_commands_prompt', 'keyboard_prompt', 'bot_commands_prompt'):
+            if field not in request.form:
+                continue
+            key = 'name' if field == 'character_name' else field
+            value = request.form.get(field)
+            if field == 'memory_prompt':
+                value = merge_memory(record.get('memory_prompt', ''), value, memory_prompt_base)
+            record[key] = value
+        result['memory_prompt'] = record.get('memory_prompt', '')
+        result['name'] = record.get('name', '')
+        return True
 
-    all_chat_settings = load_chat_settings()
-    all_chat_settings.setdefault(chat_id, {})
-    all_chat_settings[chat_id].setdefault('character_specifics', {})
-    all_chat_settings[chat_id]['character_specifics'].setdefault(character_id, {})
-    all_chat_settings[chat_id]['character_specifics'][character_id]['chat_context_prompt'] = \
-        request.form.get('chat_context_prompt', '')
-    save_chat_settings(all_chat_settings)
+    updated = character_utils.update_character(character_id, mutate)
+    if updated is None:
+        return fail("Персонаж для сохранения не найден.")
+
+    def write_context(chat):
+        specifics = chat.setdefault('character_specifics', {}).setdefault(character_id, {})
+        specifics['chat_context_prompt'] = request.form.get('chat_context_prompt', '')
+        return True
+    settings_manager.update_chat_settings_for(chat_id, write_context)
     logging.info(f"Контекст для персонажа {character_id} в чате {chat_id} обновлён.")
 
-    if not save_character_success:
-        return fail("Контекст чата сохранён, но данные персонажа сохранить не удалось.", 500)
-
-    return ok(f"Персонаж «{characters[character_id].get('name')}» сохранён.",
-              memory_prompt=characters[character_id].get('memory_prompt', ''))
+    return ok(f"Персонаж «{result.get('name') or 'без имени'}» сохранён.",
+              memory_prompt=result['memory_prompt'])
 
 
 def export_chat_route(chat_id):

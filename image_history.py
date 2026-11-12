@@ -1,75 +1,80 @@
-"""Временная связь отправленных картинок с ID сообщений, отдельно для каждого чата."""
-import json
-import logging
-import os
+"""Временная связь отправленных картинок с ID сообщений, отдельно для каждого чата.
+
+Старая схема хранила per-chat {msg_id: {codename, description, at, ttl_hours, photo_id}}.
+В SQLite живёт только {chat_id, message_id, codename, at}: описание тянется из images,
+photo_id нигде не читается, ttl задаётся на лету при чтении/очистке.
+"""
+
 import threading
 import time
 
-from instance_paths import private_path
-FILE = private_path('image_message_map.json')
+import db
+import image_store
+
+
 _lock = threading.RLock()
+_DEFAULT_TTL_H = 168
 
 
-def _load():
-    try:
-        with open(FILE, encoding='utf-8') as stream:
-            data = json.load(stream)
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        logging.warning('Не удалось прочитать связи отправленных изображений.')
-        return {}
-
-
-def _save(data):
-    os.makedirs(os.path.dirname(FILE), exist_ok=True)
-    temp = FILE + '.tmp'
-    with open(temp, 'w', encoding='utf-8') as stream:
-        json.dump(data, stream, ensure_ascii=False)
-    os.replace(temp, FILE)
-
-
-def _prune(data, settings_for_chat=None):
-    changed = False
+def _prune(settings_for_chat=None):
+    """Удаляет просроченные записи. True, если что-то удалилось."""
     now = time.time()
-    for chat_id, entries in list(data.items()):
-        settings = settings_for_chat(int(chat_id)) if settings_for_chat else None
-        ttl = max(0, float(settings.get('image_history_ttl_hours', 168))) if settings else None
-        for msg_id, entry in list(entries.items()):
-            hours = ttl if ttl is not None else entry.get('ttl_hours', 168)
-            if now >= entry['at'] + hours * 3600:
-                del entries[msg_id]; changed = True
-        if not entries:
-            del data[chat_id]; changed = True
-    return changed
+    with db.transaction(db.private()) as conn:
+        rows = conn.execute(
+            'SELECT chat_id, message_id, codename, at FROM image_message_map'
+        ).fetchall()
+        removed = 0
+        for row in rows:
+            cid = int(row['chat_id'])
+            settings = settings_for_chat(cid) if settings_for_chat else None
+            ttl = (max(0, float(settings.get('image_history_ttl_hours', _DEFAULT_TTL_H)))
+                   if settings else _DEFAULT_TTL_H)
+            if now >= float(row['at']) + ttl * 3600:
+                conn.execute(
+                    'DELETE FROM image_message_map WHERE chat_id = ? AND message_id = ?',
+                    (cid, int(row['message_id'])))
+                removed += 1
+        return removed > 0
 
 
 def cleanup(settings_for_chat=None):
     """Удаляет просроченные записи; фоновый вызов раз в минуту, без запросов к Telegram."""
     with _lock:
-        data = _load()
-        if _prune(data, settings_for_chat): _save(data)
+        _prune(settings_for_chat)
 
 
-def remember(chat_id, sent_messages, images, ttl_hours=168):
-    """Порядок возвращённых сообщений соответствует порядку картинок альбома."""
+def remember(chat_id, sent_messages, images, ttl_hours=_DEFAULT_TTL_H):
+    """Порядок отправленных сообщений соответствует порядку картинок альбома."""
+    if ttl_hours <= 0:
+        return
+    now = time.time()
     with _lock:
-        data = _load(); _prune(data)
-        entries = data.setdefault(str(chat_id), {})
-        for message, image in zip(sent_messages, images):
-            if not message or ttl_hours <= 0: continue
-            photo = getattr(message, 'photo', None)
-            entries[str(message.id)] = {'codename': image['codename'],
-                'description': image.get('description', ''), 'at': time.time(), 'ttl_hours': ttl_hours,
-                'photo_id': str(photo.id) if photo else None}
-        if not entries: data.pop(str(chat_id), None)
-        _save(data)
+        _prune()
+        with db.transaction(db.private()) as conn:
+            for message, image in zip(sent_messages, images):
+                if not message:
+                    continue
+                conn.execute(
+                    'INSERT INTO image_message_map (chat_id, message_id, codename, at) '
+                    'VALUES (?, ?, ?, ?) ON CONFLICT(chat_id, message_id) '
+                    'DO UPDATE SET codename = excluded.codename, at = excluded.at',
+                    (int(chat_id), int(message.id), str(image['codename']), now))
 
 
-def for_chat(chat_id, ttl_hours=168):
+def for_chat(chat_id, ttl_hours=_DEFAULT_TTL_H):
+    """{message_id: {codename, description, at}} для чата, с очисткой по ttl на лету."""
     with _lock:
-        data = _load()
-        if _prune(data, lambda cid: {'image_history_ttl_hours': ttl_hours} if cid == chat_id else {}):
-            _save(data)
-        return dict(data.get(str(chat_id), {}))
+        _prune(lambda cid: {'image_history_ttl_hours': ttl_hours} if cid == int(chat_id) else {})
+        rows = db.private().execute(
+            'SELECT message_id, codename, at FROM image_message_map WHERE chat_id = ?',
+            (int(chat_id),)).fetchall()
+    descriptions = {img['codename']: img.get('description', '') for img in image_store.list_images()}
+    result = {}
+    for row in rows:
+        codename = row['codename']
+        result[str(row['message_id'])] = {
+            'codename': codename,
+            'description': descriptions.get(codename, ''),
+            'at': float(row['at']),
+        }
+    return result

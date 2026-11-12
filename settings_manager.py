@@ -1,16 +1,19 @@
-import os
 import json
 import logging
+import time
 from copy import deepcopy
+from pathlib import Path
+
 import character_utils
+import db
 import sticker_store
-from shared_storage import file_lock, read_json, write_json
-from instance_paths import ROOT, private_path
-from model_fallbacks import DEFAULT_CHAIN
 from cluster_prompts import (DEFAULT_DM_PROMPT, DEFAULT_GROUP_PROMPT, DEFAULT_GROUP_AFTER_PROMPT,
                              DEFAULT_CONTEXT_PROMPT, DEFAULT_DM_BRANCH_PROMPT, DEFAULT_DM_RETURN_PROMPT,
                              DEFAULT_DM_AFTER_PROMPT, DEFAULT_DM_CONTEXT_PROMPT)
+from instance_paths import ROOT
+from model_fallbacks import DEFAULT_CHAIN
 from voice_messages import DEFAULT_ENHANCE_PROMPT
+
 
 # Здесь, а не в calls.py: calls импортирует этот модуль.
 DEFAULT_PHONE_PROMPT = (
@@ -21,11 +24,15 @@ DEFAULT_PHONE_PROMPT = (
     "ожидая, что он положит трубку."
 )
 
-GLOBAL_SETTINGS_FILE = 'data/global_settings.json'
-ACCOUNTS_JSON_FILE = 'data/accounts.json'
+# После перехода на SQLite файлы JSON больше не используются; константы
+# оставлены для тестов и как маркеры «ключ в kv_shared / kv_private».
+GLOBAL_SETTINGS_KEY = 'global_settings'
+GLOBAL_SETTINGS_FILE = GLOBAL_SETTINGS_KEY  # back-compat alias
+ACCOUNTS_JSON_FILE = 'accounts'
 LEGACY_CHAT_SETTINGS_FILE = str(ROOT / 'data' / 'chat_settings.json')
-CHAT_SETTINGS_FILE = private_path('chat_settings.json')
-STICKER_JSON_FILE = 'data/stickers.json'
+CHAT_SETTINGS_FILE = 'chat_settings'  # имя таблицы, не файл; оставлено для patch.object в тестах
+STICKER_JSON_FILE = 'stickers'
+
 
 DEFAULT_GLOBAL_SETTINGS = {
     "media_cleanup_enabled": True,
@@ -41,15 +48,11 @@ DEFAULT_CHAT_SETTINGS = {
     "reply_load_outside_context": False,
     "reply_context_depth": 3,
     # Настройки для Gemini
-    "model_name": "", 
+    "model_name": "",
     "enable_google_search": False,
     "enable_thinking": False,
-    # None оставляет температуру по умолчанию у модели; явное значение - от 0 до 2.
     "temperature": None,
-    # Глубина рассуждений reasoning-моделей OpenAI при включённом thinking: low | medium | high.
     "reasoning_effort": "high",
-    # Слать запросы OpenAI и после исчерпания бесплатного дневного лимита (платно).
-    # По умолчанию генерация останавливается у лимита (openai_budget).
     "allow_paid_overage": False,
     # Настройки памяти
     "enable_auto_memory": True,
@@ -58,7 +61,7 @@ DEFAULT_CHAT_SETTINGS = {
     "can_see_videos": True,
     "can_see_audio": True,
     "can_see_files_pdf": True,
-    "ignore_all_media": False, 
+    "ignore_all_media": False,
     # Для Auto-Mode
     "auto_fallback_enabled": True,
     "auto_fallback_models": DEFAULT_CHAIN.copy(),
@@ -68,11 +71,7 @@ DEFAULT_CHAT_SETTINGS = {
     "auto_mode_initial_wait": 6.0,
     "auto_mode_no_reply_timeout": 4.0,
     "auto_mode_no_reply_suffix": "\n\n(Тебе давно не отвечали. Вежливо поинтересуйся, все ли в порядке или почему молчат.)",
-    # Нейро-таймер: ждать до `[YYYY-MM-DD HH:MM:SS]` из ответа модели перед отправкой.
-    # Только авто-режим; время в прошлом игнорируется.
     "neuro_timer_enabled": False,
-    # «Офлайн-окно»: столько секунд бот не читает чат, даже если пришло входящее.
-    # После окна входящее отменяет ход и запускает генерацию заново.
     "neuro_timer_offline_limit_s": 900.0,
     "cluster_chatting_enabled": False,
     "cluster_no_commitment": False,
@@ -81,22 +80,16 @@ DEFAULT_CHAT_SETTINGS = {
     "cluster_group_prompt": DEFAULT_GROUP_PROMPT,
     "cluster_context_prompt": DEFAULT_CONTEXT_PROMPT,
     "cluster_group_after_prompt": DEFAULT_GROUP_AFTER_PROMPT,
-    # Ветка write_person() из лички: свои промпты и возврат на один ответ, когда
-    # в исходной личке наберётся столько входящих (0 - не возвращаться до конца ветки).
     "dm_branch_prompt": DEFAULT_DM_BRANCH_PROMPT,
     "dm_branch_return_prompt": DEFAULT_DM_RETURN_PROMPT,
     "dm_branch_after_prompt": DEFAULT_DM_AFTER_PROMPT,
     "dm_branch_context_prompt": DEFAULT_DM_CONTEXT_PROMPT,
     "dm_branch_return_after_messages": 3,
-    # Пустой словарь означает полное наследование настроек основной группы.
     "cluster_dm_settings_overrides": {},
     # Для telegram_utils (симуляция)
     "sticker_choosing_delay_min": 2.0,
     "sticker_choosing_delay_max": 5.5,
-    # Показывать модели стикеры картинкой + `sticker(id=NNN)`, а не текстовым codename.
-    # Дороже (каждый стикер = картинка в промпте), но модель понимает контекст точно.
     "stickers_as_images": False,
-    # Задержка «выбора картинки» - та же схема, что у стикеров. По умолчанию совпадает.
     "image_choosing_delay_min": 2.0,
     "image_choosing_delay_max": 5.5,
     "image_additional_delay_min": 0.2,
@@ -107,23 +100,18 @@ DEFAULT_CHAT_SETTINGS = {
     "base_thinking_delay_s_min": 1.2,
     "base_thinking_delay_s_max": 2.8,
     "max_typing_duration_s": 25.0,
-    # Голос персонажа - общий для звонков и голосовых сообщений.
     "voice_name": "Puck",
-    # Свой голос голосовых (дизайнерский, клон, библиотека Google); пусто = voice_name.
     "voice_message_voice": "",
-    # Голосовые сообщения (voice_messages.py): первая модель TTS-лестницы ai_router.
     "voice_tts_model": "gemini-3.8-flash-tts",
     "voice_enhance_enabled": False,
-    "voice_enhance_model": "",  # пусто = самая умная бесплатная GPT (voice_messages.enhance_chain)
+    "voice_enhance_model": "",
     "voice_enhance_prompt": DEFAULT_ENHANCE_PROMPT,
     "voice_enhance_context_messages": 20,
-    # Псевдо-запись, пока голосовое озвучивается: попытка, затем с шансом - пауза.
     "voice_record_attempt_s_min": 2.0,
     "voice_record_attempt_s_max": 6.0,
     "voice_record_break_chance": 0.3,
     "voice_record_break_s_min": 1.0,
     "voice_record_break_s_max": 4.0,
-    # Голосовые звонки - целиком в calls.py; здесь только дефолты каскада.
     "calls_enabled": False,
     "calls_live_model": "gemini-3.8-live",
     "calls_phone_prompt": DEFAULT_PHONE_PROMPT,
@@ -133,7 +121,7 @@ DEFAULT_CHAT_SETTINGS = {
     "calls_memory_transcript": True,
     "calls_max_duration_s": 300,
     "calls_silence_timeout_s": 30,
-    "calls_history_recent_messages": 0,  # 0 = столько же, сколько num_messages_to_fetch
+    "calls_history_recent_messages": 0,
     "calls_reply_pause_ms": 500,
     "calls_barge_in_ms": 400,
     "calls_speech_rms": 300,
@@ -148,88 +136,175 @@ DEFAULT_CHAT_SETTINGS = {
     "max_lost_words": 1,
 }
 
+
+# ---------------------------------------------------------------------------
+# Глобальные настройки и аккаунты
+# ---------------------------------------------------------------------------
+
 def load_global_settings():
-    """Загружает глобальные настройки из JSON файла."""
     settings = DEFAULT_GLOBAL_SETTINGS.copy()
-    try:
-        if os.path.exists(GLOBAL_SETTINGS_FILE):
-            with open(GLOBAL_SETTINGS_FILE, 'r', encoding='utf-8') as f:
-                loaded_settings = json.load(f)
-                settings.update(loaded_settings)
-        return settings
-    except (FileNotFoundError, json.JSONDecodeError, ValueError) as e:
-        logging.warning(f"Не удалось загрузить файл глобальных настроек ({GLOBAL_SETTINGS_FILE}): {e}. Будут использованы настройки по умолчанию.")
-        return settings
+    loaded = db.kv_get(db.shared(), 'kv_shared', GLOBAL_SETTINGS_KEY, default={}) or {}
+    if isinstance(loaded, dict):
+        settings.update(loaded)
+    return settings
+
 
 def save_global_settings(settings_dict):
-    """Сохраняет словарь глобальных настроек в JSON файл."""
     try:
-        os.makedirs(os.path.dirname(GLOBAL_SETTINGS_FILE), exist_ok=True)
-        write_json(GLOBAL_SETTINGS_FILE, settings_dict)
+        with db.transaction(db.shared()) as conn:
+            db.kv_set(conn, 'kv_shared', GLOBAL_SETTINGS_KEY, settings_dict)
         return True
-    except IOError as e:
-        logging.error(f"Ошибка сохранения файла глобальных настроек ({GLOBAL_SETTINGS_FILE}): {e}")
+    except Exception as e:
+        logging.error('Ошибка сохранения глобальных настроек: %s', e)
         return False
+
 
 def load_accounts():
-    """Загружает список доступных аккаунтов из JSON файла."""
+    """{name: session_path} - общий между инстансами."""
     try:
-        if os.path.exists(ACCOUNTS_JSON_FILE):
-            with open(ACCOUNTS_JSON_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        return {}
-    except (json.JSONDecodeError, IOError) as e:
-        logging.error(f"Ошибка чтения файла '{ACCOUNTS_JSON_FILE}': {e}")
+        rows = db.shared().execute('SELECT name, session FROM accounts').fetchall()
+        return {row['name']: row['session'] for row in rows}
+    except Exception as e:
+        logging.error('Ошибка чтения аккаунтов: %s', e)
         return {}
 
-def load_chat_settings():
-    """Загружает настройки чатов этого инстанса; старые копирует только один раз."""
-    try:
-        if CHAT_SETTINGS_FILE != LEGACY_CHAT_SETTINGS_FILE and not os.path.exists(CHAT_SETTINGS_FILE):
-            with file_lock(CHAT_SETTINGS_FILE):
-                if not os.path.exists(CHAT_SETTINGS_FILE):
-                    # Общий старый файл заменяется атомарно; копия дальше независима.
-                    write_json(CHAT_SETTINGS_FILE, read_json(LEGACY_CHAT_SETTINGS_FILE, {}))
-        if os.path.exists(CHAT_SETTINGS_FILE):
-            with open(CHAT_SETTINGS_FILE, 'r', encoding='utf-8') as f:
-                return {int(k): v for k, v in json.load(f).items()}
-        return {}
-    except (FileNotFoundError, json.JSONDecodeError, ValueError) as e:
-        logging.warning(f"Не удалось загрузить файл настроек ({CHAT_SETTINGS_FILE}): {e}. Будет использован пустой словарь.")
-        return {}
 
-def save_chat_settings(settings_dict):
-    """Сохраняет словарь настроек чатов в JSON файл."""
+def save_accounts(accounts_dict):
+    """Полностью заменяет список аккаунтов."""
     try:
-        os.makedirs(os.path.dirname(CHAT_SETTINGS_FILE), exist_ok=True)
-        
-        settings_to_save = {str(k): v for k, v in settings_dict.items()}
-        write_json(CHAT_SETTINGS_FILE, settings_to_save)
+        with db.transaction(db.shared()) as conn:
+            conn.execute('DELETE FROM accounts')
+            for name, session in (accounts_dict or {}).items():
+                conn.execute('INSERT INTO accounts (name, session) VALUES (?, ?)',
+                             (str(name), str(session)))
         return True
-    except IOError as e:
-        logging.error(f"Ошибка сохранения файла настроек ({CHAT_SETTINGS_FILE}): {e}")
+    except Exception as e:
+        logging.error('Ошибка сохранения аккаунтов: %s', e)
         return False
 
-def _all_chat_settings_files():
-    """Настройки чатов всех инстансов: персонажи у них общие."""
-    files = [LEGACY_CHAT_SETTINGS_FILE, CHAT_SETTINGS_FILE]
-    files += [str(path) for path in (ROOT / 'data' / 'instances').glob('*/chat_settings.json')]
-    return list(dict.fromkeys(os.path.normcase(os.path.abspath(path)) for path in files))
+
+# ---------------------------------------------------------------------------
+# Настройки чатов
+# ---------------------------------------------------------------------------
+
+def load_chat_settings():
+    """{chat_id: settings_dict} - только из текущего инстанса."""
+    try:
+        rows = db.private().execute('SELECT chat_id, data FROM chat_settings').fetchall()
+        result = {}
+        for row in rows:
+            try:
+                result[int(row['chat_id'])] = json.loads(row['data'])
+            except (TypeError, ValueError):
+                continue
+        return result
+    except Exception as e:
+        logging.warning('Не удалось загрузить настройки чатов: %s', e)
+        return {}
 
 
-def _edit_character_specifics(edit):
-    """edit(chat) -> bool для каждого чата каждого инстанса; файл пишется, если что-то поменялось."""
-    for path in _all_chat_settings_files():
-        if not os.path.exists(path):
+def save_chat_settings(settings_dict):
+    """Сохраняет все чаты одной транзакцией. Отсутствующие строки удаляет."""
+    try:
+        now = time.time()
+        wanted = {int(k): v for k, v in (settings_dict or {}).items() if isinstance(v, dict)}
+        with db.transaction(db.private()) as conn:
+            existing = {int(r['chat_id']) for r in conn.execute('SELECT chat_id FROM chat_settings').fetchall()}
+            for chat_id, record in wanted.items():
+                conn.execute(
+                    'INSERT INTO chat_settings (chat_id, data, updated_at) VALUES (?, ?, ?) '
+                    'ON CONFLICT(chat_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
+                    (chat_id, json.dumps(record, ensure_ascii=False), now),
+                )
+            for chat_id in existing - wanted.keys():
+                conn.execute('DELETE FROM chat_settings WHERE chat_id = ?', (chat_id,))
+        return True
+    except Exception as e:
+        logging.error('Ошибка сохранения настроек чатов: %s', e)
+        return False
+
+
+def update_chat_settings_for(chat_id, mutator):
+    """Атомарное read-modify-write для одного чата.
+
+    `mutator(dict)` правит словарь на месте и возвращает truthy, если что-то поменял.
+    Если dict был пуст и остался пуст - ничего не пишем.
+    """
+    with db.transaction(db.private()) as conn:
+        row = conn.execute('SELECT data FROM chat_settings WHERE chat_id = ?',
+                           (int(chat_id),)).fetchone()
+        try:
+            current = json.loads(row['data']) if row else {}
+        except (TypeError, ValueError):
+            current = {}
+        changed = bool(mutator(current))
+        if changed:
+            conn.execute(
+                'INSERT INTO chat_settings (chat_id, data, updated_at) VALUES (?, ?, ?) '
+                'ON CONFLICT(chat_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at',
+                (int(chat_id), json.dumps(current, ensure_ascii=False), time.time()),
+            )
+        return changed
+
+
+def _all_instance_dbs():
+    """Все teeka.db этого пользователя: основной + инстансы. Персонажи общие, поэтому
+    forget_character и copy_character_specifics должны пройтись по всем."""
+    paths = [ROOT / 'data' / 'teeka.db']
+    paths += list((ROOT / 'data' / 'instances').glob('*/teeka.db'))
+    seen = set()
+    result = []
+    for path in paths:
+        try:
+            key = str(path.resolve()).casefold()
+        except OSError:
+            key = str(path).casefold()
+        if key in seen:
             continue
-        with file_lock(path):
-            chats = read_json(path, {})
-            changed = False
-            for chat in chats.values():
-                if isinstance(chat, dict):
-                    changed = edit(chat) or changed
-            if changed:
-                write_json(path, chats)
+        seen.add(key)
+        if path.exists():
+            result.append(str(path))
+    return result
+
+
+def _edit_each_chat_across_instances(edit):
+    """edit(chat_dict) -> truthy, если что-то поменял; обходит все инстансы."""
+    import sqlite3
+    for path in _all_instance_dbs():
+        try:
+            conn = sqlite3.connect(path, timeout=10, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA journal_mode = WAL')
+            conn.execute('PRAGMA busy_timeout = 5000')
+            # Таблица может ещё не быть создана (пустая БД из миграции).
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if 'chat_settings' not in tables:
+                conn.close()
+                continue
+            conn.execute('BEGIN IMMEDIATE')
+            rows = conn.execute('SELECT chat_id, data FROM chat_settings').fetchall()
+            now = time.time()
+            for row in rows:
+                try:
+                    chat = json.loads(row['data'])
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(chat, dict):
+                    continue
+                if edit(chat):
+                    conn.execute(
+                        'UPDATE chat_settings SET data = ?, updated_at = ? WHERE chat_id = ?',
+                        (json.dumps(chat, ensure_ascii=False), now, int(row['chat_id'])),
+                    )
+            conn.execute('COMMIT')
+        except Exception as e:
+            logging.warning('Правка настроек чатов в %s не удалась: %s', path, e)
+            try: conn.execute('ROLLBACK')
+            except Exception: pass
+        finally:
+            try: conn.close()
+            except Exception: pass
 
 
 def copy_character_specifics(source_id, new_id):
@@ -239,8 +314,9 @@ def copy_character_specifics(source_id, new_id):
         if source_id not in specifics:
             return False
         specifics[new_id] = deepcopy(specifics[source_id])
+        chat['character_specifics'] = specifics
         return True
-    _edit_character_specifics(edit)
+    _edit_each_chat_across_instances(edit)
 
 
 def forget_character(character_id):
@@ -251,16 +327,15 @@ def forget_character(character_id):
             chat.pop('active_character_id')
             changed = True
         return changed
-    _edit_character_specifics(edit)
+    _edit_each_chat_across_instances(edit)
 
+
+# ---------------------------------------------------------------------------
+# Иерархия настроек чата (без изменений по смыслу)
+# ---------------------------------------------------------------------------
 
 def get_chat_settings(chat_id):
-    """
-    Получает настройки для конкретного чата с учетом иерархии:
-    1. Базовые дефолты.
-    2. Настройки по умолчанию для активного персонажа.
-    3. Специфичные настройки для этого персонажа в этом чате.
-    """
+    """Иерархия: DEFAULT -> persona defaults -> chat overrides."""
     final_settings = deepcopy(DEFAULT_CHAT_SETTINGS)
 
     all_chat_settings = load_chat_settings()
@@ -276,14 +351,12 @@ def get_chat_settings(chat_id):
             final_settings.update(_with_shared_voice(_with_current_timeout(char_defaults)))
 
             char_in_chat_specifics = chat_specific_settings.get('character_specifics', {}).get(active_character_id, {})
-            
+
             final_settings['chat_context_prompt'] = char_in_chat_specifics.get('chat_context_prompt', '')
-            
+
             char_in_chat_advanced = char_in_chat_specifics.get('advanced_settings', {})
             final_settings.update(_with_shared_voice(_with_current_timeout(char_in_chat_advanced)))
 
-    # Кластер управляет конкретной основной группой. Копия настроек персонажа
-    # по умолчанию не должна незаметно включать его во всех остальных чатах.
     explicit_advanced = chat_specific_settings.get('character_specifics', {}).get(
         active_character_id, {}).get('advanced_settings', {}) if active_character_id else {}
     final_settings['cluster_chatting_enabled'] = bool(
@@ -295,7 +368,6 @@ def get_chat_settings(chat_id):
 
 
 def _with_shared_voice(values):
-    """Голос, сохранённый до общего voice_name, жил в calls_voice."""
     result = dict(values)
     legacy = result.pop('calls_voice', None)
     if legacy and 'voice_name' not in result:
@@ -304,19 +376,23 @@ def _with_shared_voice(values):
 
 
 def _with_current_timeout(values):
-    """Обновляет старый стандарт ожидания; явный новый выбор пользователя сохраняется."""
     result = dict(values)
     if result.get('auto_fallback_timeout_version', 1) < 2 and result.get('auto_fallback_request_timeout_s') == 120:
         result['auto_fallback_request_timeout_s'] = 300
     return result
 
+
+# ---------------------------------------------------------------------------
+# Стикеры: тонкие обёртки над sticker_store
+# ---------------------------------------------------------------------------
+
 def load_sticker_data():
-    """Данные о стикерах в схеме v2 (см. sticker_store)."""
     return sticker_store.load()
 
+
 def save_sticker_data(data):
-    """Сохраняет данные о стикерах."""
     return sticker_store.save(data)
+
 
 def structure_sticker_data(sticker_db: dict) -> list:
     """
@@ -345,10 +421,8 @@ def structure_sticker_data(sticker_db: dict) -> list:
         return {
             "codename": codename,
             "description": data.get("description", ""),
-            # id первого стикера - для превью в интерфейсе
             "sticker_id": stickers[0].get("id") if stickers else None,
             "count": len(stickers),
-            # Сколько из них модель получает только текстом - UI помечает такие.
             "quarantined_count": sum(1 for s in stickers if s.get("quarantined")),
         }
 
@@ -365,20 +439,19 @@ def structure_sticker_data(sticker_db: dict) -> list:
     if unassigned_stickers:
         sets["остальные"] = {
             "description": "Стикеры без определенного набора.",
-            "stickers": unassigned_stickers
+            "stickers": unassigned_stickers,
         }
-    
+
     result_list = []
     for name, data in sets.items():
         if not data["stickers"] and name in individual_stickers:
             continue
-        
         data["stickers"].sort(key=lambda x: x["codename"])
         result_list.append({"set_name": name, **data})
-    
-    result_list.sort(key=lambda x: x["set_name"])
 
+    result_list.sort(key=lambda x: x["set_name"])
     return result_list
+
 
 def generate_sticker_prompt(enabled_sticker_packs: list, vision_mode: bool = False) -> str:
     """
@@ -391,30 +464,29 @@ def generate_sticker_prompt(enabled_sticker_packs: list, vision_mode: bool = Fal
 
     structured_sets = structure_sticker_data(sticker_db)
     enabled_set = set(enabled_sticker_packs)
-    
+
     prompt_lines = []
 
     for sticker_set in structured_sets:
-            
         enabled_stickers_in_set = [
-            sticker for sticker in sticker_set.get('stickers', []) 
+            sticker for sticker in sticker_set.get('stickers', [])
             if sticker['codename'] in enabled_set
         ]
 
         if enabled_stickers_in_set:
             if prompt_lines:
-                prompt_lines.append("") 
+                prompt_lines.append("")
 
             prompt_lines.append(f"Набор: {sticker_set['set_name']}")
             if sticker_set.get('description'):
                 prompt_lines.append(f"Описание: {sticker_set['description']}")
-            
+
             for sticker in enabled_stickers_in_set:
                 line = f"- {sticker['codename']}"
                 if sticker.get('description'):
                     line += f": {sticker['description']}"
                 prompt_lines.append(line)
-    
+
     if not prompt_lines:
         return ""
 

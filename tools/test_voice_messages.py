@@ -26,6 +26,7 @@ import settings_manager
 import telegram_utils
 import voice_history
 import voice_messages
+from tools._db_helper import DbTempMixin
 
 
 class FakeAction:
@@ -234,7 +235,7 @@ class SendVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.client.send_file.assert_not_awaited()
 
 
-class AnchorTests(unittest.TestCase):
+class AnchorTests(DbTempMixin, unittest.TestCase):
     def test_history_shows_own_voice_as_command(self):
         from datetime import datetime
         message = SimpleNamespace(id=50, date=datetime(2026, 10, 28, 12), sender_id=1, sender=None, out=True,
@@ -255,28 +256,27 @@ class AnchorTests(unittest.TestCase):
         self.assertTrue(history[0]['parts'][0]['text'].endswith('voice([laughs] ну привет)'))
 
     def test_store_and_transcript(self):
-        with _tempfile.TemporaryDirectory() as folder, \
-             patch.object(voice_history, 'FILE', _os.path.join(folder, 'voice.json')):
-            voice_history.remember(-5, 12, 'привет', model='m', original=None)
-            self.assertEqual(voice_history.spoken_text(-5, 12), 'привет')
-            self.assertIsNone(voice_history.spoken_text(-5, 13))
-            with open(voice_history.FILE, encoding='utf-8') as stream:
-                self.assertNotIn('original', json.load(stream)['-5']['12'])
+        voice_history.remember(-5, 12, 'привет', model='m', original=None)
+        self.assertEqual(voice_history.spoken_text(-5, 12), 'привет')
+        self.assertIsNone(voice_history.spoken_text(-5, 13))
+        entry = voice_history.for_chat(-5)['12']
+        self.assertNotIn('original', entry)
 
-            async def iter_messages(_chat, limit):
-                for msg in (SimpleNamespace(id=13, out=False, message='а ты?', sender=SimpleNamespace(first_name='Аня')),
-                            SimpleNamespace(id=12, out=True, message='', sender=None),
-                            SimpleNamespace(id=11, out=False, message='', sender=None)):
-                    yield msg
-            transcript = asyncio.run(voice_messages.plain_transcript(
-                SimpleNamespace(iter_messages=iter_messages), -5, 10))
+        async def iter_messages(_chat, limit):
+            for msg in (SimpleNamespace(id=13, out=False, message='а ты?', sender=SimpleNamespace(first_name='Аня')),
+                        SimpleNamespace(id=12, out=True, message='', sender=None),
+                        SimpleNamespace(id=11, out=False, message='', sender=None)):
+                yield msg
+        transcript = asyncio.run(voice_messages.plain_transcript(
+            SimpleNamespace(iter_messages=iter_messages), -5, 10))
         self.assertEqual(transcript, 'ты (голосовое): привет\nАня: а ты?')
 
 
-class ListenedTests(unittest.TestCase):
+class ListenedTests(DbTempMixin, unittest.TestCase):
     """Чужое голосовое или кружок становится прослушанным, когда прогрузилось."""
 
     def setUp(self):
+        super().setUp()
         telegram_utils._listen_pending.clear()
         telegram_utils._media_download_tasks.clear()
 
@@ -355,7 +355,7 @@ class ListenedTests(unittest.TestCase):
         self.assertEqual(self._requests(55, self._message(64, unread=False)), [])
 
 
-class SettingsTests(unittest.TestCase):
+class SettingsTests(DbTempMixin, unittest.TestCase):
     def test_legacy_calls_voice_becomes_shared_voice(self):
         self.assertEqual(settings_manager._with_shared_voice({'calls_voice': 'Kore'}), {'voice_name': 'Kore'})
         self.assertEqual(settings_manager._with_shared_voice({'calls_voice': 'Kore', 'voice_name': 'Puck'}),
@@ -365,17 +365,14 @@ class SettingsTests(unittest.TestCase):
 
     def test_system_commands_get_voice_line_once(self):
         self.assertIn('voice(', character_utils.DEFAULT_SYSTEM_COMMANDS_PROMPT)
-        with _tempfile.TemporaryDirectory() as folder:
-            path = _os.path.join(folder, 'characters.json')
-            with open(path, 'w', encoding='utf-8') as stream:
-                json.dump({'old': {'system_commands_prompt': 'Команды.\n'},
-                           'removed': {'system_commands_prompt': 'Без голоса', 'voice_command_added': True},
-                           'edited': {'system_commands_prompt': 'voice(текст) - голосовое', 'voice_command_added': True}},
-                          stream)
-            with patch.object(character_utils, 'CHARACTERS_FILE', path):
-                character_utils.ensure_voice_command()
-                character_utils.ensure_voice_command()
-                characters = character_utils.load_characters()
+        character_utils.save_characters({
+            'old': {'system_commands_prompt': 'Команды.\n'},
+            'removed': {'system_commands_prompt': 'Без голоса', 'voice_command_added': True},
+            'edited': {'system_commands_prompt': 'voice(текст) - голосовое', 'voice_command_added': True},
+        })
+        character_utils.ensure_voice_command()
+        character_utils.ensure_voice_command()
+        characters = character_utils.load_characters()
         self.assertEqual(characters['old']['system_commands_prompt'],
                          'Команды.\n' + character_utils.VOICE_COMMAND_PROMPT)
         self.assertEqual(characters['removed']['system_commands_prompt'], 'Без голоса')

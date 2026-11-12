@@ -1,50 +1,54 @@
 """Голосовые, отправленные ботом: ID сообщения → озвученный текст. Хранится без срока жизни."""
-import json
-import logging
-import os
+
 import threading
 import time
 
-from instance_paths import private_path
+import db
 
-FILE = private_path('voice_message_map.json')
+
 _lock = threading.RLock()
 
 
-def _load():
-    try:
-        with open(FILE, encoding='utf-8') as stream:
-            data = json.load(stream)
-        return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError):
-        logging.warning('Не удалось прочитать тексты отправленных голосовых.')
-        return {}
-
-
-def _save(data):
-    os.makedirs(os.path.dirname(FILE), exist_ok=True)
-    temp = FILE + '.tmp'
-    with open(temp, 'w', encoding='utf-8') as stream:
-        json.dump(data, stream, ensure_ascii=False)
-    os.replace(temp, FILE)
-
-
 def remember(chat_id, message_id, text, **meta):
+    entry = {'text': text, 'at': time.time(),
+             **{k: v for k, v in meta.items() if v is not None}}
     with _lock:
-        data = _load()
-        data.setdefault(str(chat_id), {})[str(message_id)] = {
-            'text': text, 'at': time.time(), **{k: v for k, v in meta.items() if v is not None}}
-        _save(data)
+        with db.transaction(db.private()) as conn:
+            conn.execute(
+                'INSERT INTO voice_message_map (chat_id, message_id, data) VALUES (?, ?, ?) '
+                'ON CONFLICT(chat_id, message_id) DO UPDATE SET data = excluded.data',
+                (int(chat_id), int(message_id),
+                 __import__('json').dumps(entry, ensure_ascii=False)),
+            )
 
 
 def for_chat(chat_id):
+    import json
     with _lock:
-        return dict(_load().get(str(chat_id), {}))
+        rows = db.private().execute(
+            'SELECT message_id, data FROM voice_message_map WHERE chat_id = ?',
+            (int(chat_id),)).fetchall()
+    result = {}
+    for row in rows:
+        try:
+            result[str(row['message_id'])] = json.loads(row['data'])
+        except (TypeError, ValueError):
+            continue
+    return result
 
 
 def spoken_text(chat_id, message_id, entries=None):
     """Текст голосового бота или None, если сообщение не наше голосовое."""
-    entry = (entries if entries is not None else for_chat(chat_id)).get(str(message_id))
-    return entry.get('text') if entry else None
+    if entries is not None:
+        entry = entries.get(str(message_id))
+        return entry.get('text') if entry else None
+    row = db.private().execute(
+        'SELECT data FROM voice_message_map WHERE chat_id = ? AND message_id = ?',
+        (int(chat_id), int(message_id))).fetchone()
+    if row is None:
+        return None
+    import json
+    try:
+        return json.loads(row['data']).get('text')
+    except (TypeError, ValueError):
+        return None

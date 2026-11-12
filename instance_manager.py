@@ -18,11 +18,13 @@ import uuid
 
 import ai_router
 
+import db
 import instance_paths as paths
-from shared_storage import FileLease, file_lock, read_json, write_json
+from shared_storage import FileLease, file_lock
 
-CONFIG_FILE = paths.ROOT / 'data' / 'instances.json'
-ACCOUNTS_FILE = paths.ROOT / 'data' / 'accounts.json'
+# Константы-маркеры для file_lock (раньше были путями к JSON).
+CONFIG_FILE = 'instances'
+ACCOUNTS_FILE = 'accounts'
 _processes = {}
 _leases = []
 _own = {'id': paths.INSTANCE_ID, 'name': 'Основной инстанс', 'port': 5001,
@@ -30,16 +32,116 @@ _own = {'id': paths.INSTANCE_ID, 'name': 'Основной инстанс', 'por
 _server = None
 
 
-def runtime_file(instance_id):
-    return paths.ROOT / 'data' / 'instances' / instance_id / 'runtime.json'
+def _runtime_lock_key(instance_id):
+    """Ключ для file_lock: раньше брал путь runtime.json, теперь синтетический."""
+    return f'runtime:{instance_id}'
+
+
+def _load_runtime(instance_id):
+    """{pid, started_at} этого инстанса из его приватного kv_private."""
+    import sqlite3
+    path = paths.ROOT / 'data' / 'instances' / instance_id / 'teeka.db' \
+        if instance_id != 'main' else paths.ROOT / 'data' / 'teeka.db'
+    if not path.exists():
+        return {}
+    try:
+        conn = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if 'kv_private' not in tables:
+                return {}
+            row = conn.execute("SELECT data FROM kv_private WHERE key='runtime'").fetchone()
+            if row is None:
+                return {}
+            try:
+                return json.loads(row['data']) or {}
+            except (TypeError, ValueError):
+                return {}
+        finally:
+            conn.close()
+    except Exception:
+        return {}
+
+
+def _save_runtime(instance_id, value):
+    """Пишет runtime в tracked kv_private того инстанса, что его запускает.
+
+    Для текущего процесса (initialize) - прямо через db.private(). Для чужих инстансов
+    (_control start) - открываем их teeka.db отдельно.
+    """
+    if instance_id == paths.INSTANCE_ID:
+        with db.transaction(db.private()) as conn:
+            db.kv_set(conn, 'kv_private', 'runtime', value)
+        return
+    import sqlite3
+    base = paths.ROOT / 'data' / 'instances' / instance_id if instance_id != 'main' else paths.ROOT / 'data'
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / 'teeka.db'
+    conn = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+    try:
+        conn.execute('PRAGMA journal_mode = WAL')
+        conn.execute('CREATE TABLE IF NOT EXISTS kv_private (key TEXT PRIMARY KEY, data TEXT NOT NULL)')
+        conn.execute(
+            'INSERT INTO kv_private (key, data) VALUES (?, ?) '
+            'ON CONFLICT(key) DO UPDATE SET data = excluded.data',
+            ('runtime', json.dumps(value, ensure_ascii=False)),
+        )
+    finally:
+        conn.close()
 
 
 def profiles():
-    return read_json(CONFIG_FILE, {'instances': []})['instances']
+    """Все профили инстансов из общей БД."""
+    try:
+        rows = db.shared().execute('SELECT id, data FROM instances').fetchall()
+    except Exception:
+        return []
+    result = []
+    for row in rows:
+        try:
+            record = json.loads(row['data'])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(record, dict):
+            record.setdefault('id', row['id'])
+            result.append(record)
+    return result
 
 
 def profile(instance_id):
     return next((row for row in profiles() if row['id'] == instance_id), None)
+
+
+def _save_profile(record):
+    with db.transaction(db.shared()) as conn:
+        conn.execute(
+            'INSERT INTO instances (id, data) VALUES (?, ?) '
+            'ON CONFLICT(id) DO UPDATE SET data = excluded.data',
+            (str(record['id']), json.dumps(record, ensure_ascii=False)),
+        )
+
+
+def _delete_profile(instance_id):
+    with db.transaction(db.shared()) as conn:
+        conn.execute('DELETE FROM instances WHERE id = ?', (str(instance_id),))
+
+
+def _load_accounts():
+    try:
+        rows = db.shared().execute('SELECT name, session FROM accounts').fetchall()
+        return {row['name']: row['session'] for row in rows}
+    except Exception:
+        return {}
+
+
+def _save_accounts(accounts):
+    with db.transaction(db.shared()) as conn:
+        conn.execute('DELETE FROM accounts')
+        for name, session in (accounts or {}).items():
+            conn.execute('INSERT INTO accounts (name, session) VALUES (?, ?)',
+                         (str(name), str(session)))
 
 
 def _session_path(session):
@@ -96,7 +198,7 @@ def _control(row, action='status'):
 
 def _status(row):
     process = _processes.get(row['id'])
-    runtime = read_json(runtime_file(row['id']), {})
+    runtime = _load_runtime(row['id'])
     if process is not None and process.poll() is not None:
         return {'state': 'stopped', 'message': f'Процесс завершён (код {process.returncode}).'}
     if not _alive(runtime.get('pid')):
@@ -124,7 +226,7 @@ def list_instances():
         with ThreadPoolExecutor(max_workers=min(16, len(rows))) as executor:
             states = list(executor.map(_status, rows))
     else: states = []
-    accounts = read_json(ACCOUNTS_FILE, {})
+    accounts = _load_accounts()
     return {'instances': [_public(row, status) for row, status in zip(rows, states)],
             'accounts': list(accounts), 'main': {'name': _own['name'], 'account_name': _own['account_name'],
                 'url': f'http://127.0.0.1:{_own["port"]}/', 'state': 'ready'}}
@@ -142,8 +244,8 @@ def create(name, account_name='', new_account_name='', gemini_keys='', openai_ke
     if not name: raise ValueError('Введите название инстанса.')
     instance_id = uuid.uuid4().hex
     with file_lock(CONFIG_FILE), file_lock(ACCOUNTS_FILE):
-        data = read_json(CONFIG_FILE, {'instances': []})
-        accounts = read_json(ACCOUNTS_FILE, {})
+        existing = profiles()
+        accounts = _load_accounts()
         if account_name:
             if account_name not in accounts: raise ValueError('Telegram-аккаунт не найден.')
             session = accounts[account_name]
@@ -154,26 +256,25 @@ def create(name, account_name='', new_account_name='', gemini_keys='', openai_ke
             accounts[account_name] = session
         if _own['session'] and _session_path(session) == _session_path(_own['session']):
             raise ValueError('Этот аккаунт используется основным инстансом. Выберите другой.')
-        if any(_session_path(row['session']) == _session_path(session) for row in data['instances']):
+        if any(_session_path(row['session']) == _session_path(session) for row in existing):
             raise ValueError('Для этого аккаунта уже создан инстанс.')
         keys = [{'provider': provider, 'key': key, 'label': f'{provider} · {name}'}
                 for provider, text in [('gemini', gemini_keys), ('openai', openai_keys)]
                 for key in dict.fromkeys(re.split(r'[,;\s]+', str(text).strip())) if key]
-        used_ports = {row['port'] for row in data['instances']} | {_own['port']}
+        used_ports = {row['port'] for row in existing} | {_own['port']}
         port = next((port for port in range(max(5001, _own['port'] + 1), 65536) if port not in used_ports and _free_port(port)), None)
         if port is None: raise ValueError('Не найден свободный порт для инстанса.')
-        number = max([int(os.getenv('INSTANCE_NUMBER', 1))] + [row['number'] for row in data['instances']]) + 1
+        number = max([int(os.getenv('INSTANCE_NUMBER', 1))] + [row['number'] for row in existing]) + 1
         row = {'id': instance_id, 'name': name, 'account_name': account_name, 'session': session,
                'port': port, 'number': number, 'token': secrets.token_hex(32)}
         ai_router.keys.import_keys(keys, source='TeekaGramAi')
-        write_json(ACCOUNTS_FILE, accounts)
-        data['instances'].append(row)
-        write_json(CONFIG_FILE, data)
+        _save_accounts(accounts)
+        _save_profile(row)
     return _public(row, {'state': 'stopped', 'message': 'Создан. Можно запускать.'})
 
 
 def start(instance_id):
-    with file_lock(CONFIG_FILE), file_lock(runtime_file(instance_id)):
+    with file_lock(CONFIG_FILE), file_lock(_runtime_lock_key(instance_id)):
         row = profile(instance_id)
         if row is None: raise ValueError('Инстанс не найден.')
         if _status(row)['state'] != 'stopped': raise ValueError('Инстанс уже запущен.')
@@ -191,12 +292,12 @@ def start(instance_id):
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         _processes[row['id']] = process
-        write_json(runtime_file(row['id']), {'pid': process.pid, 'started_at': time.time()})
+        _save_runtime(row['id'], {'pid': process.pid, 'started_at': time.time()})
         return _public(row, {'state': 'starting', 'message': 'Запускается…'})
 
 
 def stop(instance_id):
-    with file_lock(runtime_file(instance_id)):
+    with file_lock(_runtime_lock_key(instance_id)):
         return _stop(instance_id)
 
 
@@ -217,13 +318,11 @@ def _stop(instance_id):
 
 
 def delete(instance_id):
-    with file_lock(CONFIG_FILE), file_lock(runtime_file(instance_id)):
+    with file_lock(CONFIG_FILE), file_lock(_runtime_lock_key(instance_id)):
         row = profile(instance_id)
         if row is None: raise ValueError('Инстанс не найден.')
         if _status(row)['state'] != 'stopped': raise ValueError('Сначала остановите инстанс.')
-        data = read_json(CONFIG_FILE, {'instances': []})
-        data['instances'] = [row for row in data['instances'] if row['id'] != instance_id]
-        write_json(CONFIG_FILE, data)
+        _delete_profile(instance_id)
     # Аккаунт, его сессия и настройки сохраняются; общие данные не удаляются.
 
 
@@ -236,12 +335,12 @@ def initialize(port, session, name):
         _own.update(port=port, session=session, account_name=name)
         # После сбоя основного окна живые дочерние процессы снова доступны менеджеру.
         for existing in profiles():
-            runtime = read_json(runtime_file(existing['id']), {})
+            runtime = _load_runtime(existing['id'])
             if _alive(runtime.get('pid')):
                 _processes.setdefault(existing['id'], None)
     _own['pid'] = os.getpid()
     claim_session(session)
-    write_json(runtime_file(paths.INSTANCE_ID), {'pid': os.getpid(), 'started_at': time.time()})
+    _save_runtime(paths.INSTANCE_ID, {'pid': os.getpid(), 'started_at': time.time()})
     atexit.register(shutdown)
 
 

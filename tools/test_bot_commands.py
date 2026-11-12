@@ -1,14 +1,13 @@
 """ban_him() и write_person(): парсинг, исполнение и память. Без Telegram."""
 
 import asyncio
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import bot_commands
 import character_utils
+from tools._db_helper import DbTempMixin
 
 
 class ExtractActionsTests(unittest.TestCase):
@@ -150,70 +149,60 @@ class ResolveWriteTargetTests(unittest.TestCase):
         self.assertIn('не указано', error)
 
 
-class LogBanToMemoryTests(unittest.TestCase):
+class LogBanToMemoryTests(DbTempMixin, unittest.TestCase):
     def test_line_appended_and_published(self):
-        with tempfile.TemporaryDirectory() as temp_dir, \
-             patch.object(character_utils, 'CHARACTERS_FILE', str(Path(temp_dir) / 'characters.json')):
-            character_utils.save_characters({'anna': {'name': 'Анна', 'memory_prompt': '- старое'}})
-            with patch.object(character_utils, 'publish_memory') as publish:
-                bot_commands.log_ban_to_memory('anna', 'Вася')
-            publish.assert_called_once()
-            memory = character_utils.get_character('anna')['memory_prompt']
+        character_utils.save_characters({'anna': {'name': 'Анна', 'memory_prompt': '- старое'}})
+        with patch.object(character_utils, 'publish_memory') as publish:
+            bot_commands.log_ban_to_memory('anna', 'Вася')
+        publish.assert_called_once()
+        memory = character_utils.get_character('anna')['memory_prompt']
         self.assertIn('заблокировал(а) Вася в личке.', memory)
         self.assertTrue(memory.startswith('- старое'))
 
     def test_missing_character_noop(self):
-        with tempfile.TemporaryDirectory() as temp_dir, \
-             patch.object(character_utils, 'CHARACTERS_FILE', str(Path(temp_dir) / 'characters.json')):
-            character_utils.save_characters({})
-            bot_commands.log_ban_to_memory('ghost', 'X')  # не должно падать
-            self.assertEqual(character_utils.load_characters(), {})
+        character_utils.save_characters({})
+        bot_commands.log_ban_to_memory('ghost', 'X')
+        self.assertEqual(character_utils.load_characters(), {})
 
 
-class EnsurePeerCommandsTests(unittest.TestCase):
+class EnsurePeerCommandsTests(DbTempMixin, unittest.TestCase):
     def test_appends_block_once(self):
-        with tempfile.TemporaryDirectory() as temp_dir, \
-             patch.object(character_utils, 'CHARACTERS_FILE', str(Path(temp_dir) / 'characters.json')):
-            character_utils.save_characters({
-                'legacy': {'name': 'L', 'system_commands_prompt': 'Прежние команды.'},
-                'new': {'name': 'N', 'system_commands_prompt': 'уже', 'peer_commands_added': True},
-            })
-            character_utils.ensure_peer_commands()
-            legacy = character_utils.get_character('legacy')
-            new = character_utils.get_character('new')
+        character_utils.save_characters({
+            'legacy': {'name': 'L', 'system_commands_prompt': 'Прежние команды.'},
+            'new': {'name': 'N', 'system_commands_prompt': 'уже', 'peer_commands_added': True},
+        })
+        character_utils.ensure_peer_commands()
+        legacy = character_utils.get_character('legacy')
+        new = character_utils.get_character('new')
         self.assertNotIn('ban_him()', legacy['system_commands_prompt'])
         self.assertIn('write_person', legacy['system_commands_prompt'])
         self.assertTrue(legacy['peer_commands_added'])
         self.assertEqual(new['system_commands_prompt'], 'уже')
 
     def test_second_call_is_noop(self):
-        with tempfile.TemporaryDirectory() as temp_dir, \
-             patch.object(character_utils, 'CHARACTERS_FILE', str(Path(temp_dir) / 'characters.json')):
-            character_utils.save_characters({'c': {'name': 'C', 'system_commands_prompt': 'base'}})
-            character_utils.ensure_peer_commands()
-            first = character_utils.get_character('c')['system_commands_prompt']
-            character_utils.ensure_peer_commands()
-            second = character_utils.get_character('c')['system_commands_prompt']
+        character_utils.save_characters({'c': {'name': 'C', 'system_commands_prompt': 'base'}})
+        character_utils.ensure_peer_commands()
+        first = character_utils.get_character('c')['system_commands_prompt']
+        character_utils.ensure_peer_commands()
+        second = character_utils.get_character('c')['system_commands_prompt']
         self.assertEqual(first, second)
 
 
-class DmCommandsTests(unittest.TestCase):
+class DmCommandsTests(DbTempMixin, unittest.TestCase):
     def test_legacy_ban_line_moved_once(self):
         prompt = 'Команды.\r\n' + character_utils._LEGACY_BAN_LINE + 'write_person(@x)\n'
-        with tempfile.TemporaryDirectory() as temp_dir, \
-             patch.object(character_utils, 'CHARACTERS_FILE', str(Path(temp_dir) / 'characters.json')):
-            character_utils.save_characters({
-                'old': {'name': 'O', 'system_commands_prompt': prompt},
-                'edited': {'name': 'E', 'system_commands_prompt': 'мой ban_him() текст'},
-            })
-            character_utils.ensure_command_prompts()
-            old = character_utils.get_character('old')
-            edited = character_utils.get_character('edited')
-            cleared = dict(old, system_commands_prompt='вернул ' + character_utils._LEGACY_BAN_LINE,
-                           dm_commands_prompt='', buttons_prompt='')
-            character_utils.save_characters({'old': cleared})
-            character_utils.ensure_command_prompts()
-            again = character_utils.get_character('old')
+        character_utils.save_characters({
+            'old': {'name': 'O', 'system_commands_prompt': prompt},
+            'edited': {'name': 'E', 'system_commands_prompt': 'мой ban_him() текст'},
+        })
+        character_utils.ensure_command_prompts()
+        old = character_utils.get_character('old')
+        edited = character_utils.get_character('edited')
+        cleared = dict(old, system_commands_prompt='вернул ' + character_utils._LEGACY_BAN_LINE,
+                       dm_commands_prompt='', buttons_prompt='')
+        character_utils.save_characters({'old': cleared})
+        character_utils.ensure_command_prompts()
+        again = character_utils.get_character('old')
         self.assertNotIn('ban_him', old['system_commands_prompt'])
         self.assertEqual(old['dm_commands_prompt'], character_utils.DEFAULT_DM_COMMANDS_PROMPT)
         self.assertEqual(old['buttons_prompt'], character_utils.DEFAULT_BUTTONS_PROMPT)
@@ -234,9 +223,7 @@ class DmCommandsTests(unittest.TestCase):
         self.assertNotIn('ban_him', empty)
 
     def test_new_character_gets_defaults(self):
-        with tempfile.TemporaryDirectory() as temp_dir, \
-             patch.object(character_utils, 'CHARACTERS_FILE', str(Path(temp_dir) / 'characters.json')):
-            character = character_utils.get_character(character_utils.create_new_character('N'))
+        character = character_utils.get_character(character_utils.create_new_character('N'))
         self.assertEqual(character['dm_commands_prompt'], character_utils.DEFAULT_DM_COMMANDS_PROMPT)
         self.assertEqual(character['buttons_prompt'], character_utils.DEFAULT_BUTTONS_PROMPT)
         self.assertNotIn('ban_him', character['system_commands_prompt'])

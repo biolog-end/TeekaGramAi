@@ -1,16 +1,27 @@
-"""Атомарные JSON-записи и блокировки общих файлов между инстансами."""
+"""Остатки файловых блокировок после перехода на SQLite.
+
+Хранилищем данных теперь занимается db.py (SQLite + WAL). Этот модуль оставлен ради
+двух вещей:
+
+- FileLease / file_lock - тонкий OS-mutex на отдельном `.lock`-файле. Нужен только
+  instance_manager, чтобы отметить «эту .session держит этот процесс», - на уровне
+  ОС, через msvcrt/fcntl. На JSON он больше не намекает.
+- locked - декоратор-обёртка над threading.RLock для серверных маршрутов, которые
+  делают read-modify-write по нескольким таблицам в одном HTTP-запросе: SQLite
+  изолирует отдельные statement'ы, но не всю цепочку. Ключ - произвольная строка
+  (раньше был пут к файлу); блокировка живёт в рамках процесса.
+"""
 
 from contextlib import contextmanager
 from functools import wraps
-import json
 import os
 from pathlib import Path
-import tempfile
 import threading
 import time
 
+
 _guard = threading.Lock()
-_locks = {}
+_locks: dict = {}
 _held = threading.local()
 
 
@@ -41,7 +52,8 @@ class FileLease:
                 time.sleep(.05)
 
     def close(self):
-        if self.file.closed: return
+        if self.file.closed:
+            return
         try:
             self.file.seek(0)
             if os.name == 'nt':
@@ -55,56 +67,37 @@ class FileLease:
 
 
 @contextmanager
-def file_lock(path):
-    key = os.path.normcase(str(Path(path).resolve()))
+def file_lock(key):
+    """Потоковая сериализация по произвольному ключу (раньше - пут к файлу)."""
+    key = os.path.normcase(str(key))
     with _guard:
         lock = _locks.setdefault(key, threading.RLock())
     with lock:
         held = getattr(_held, 'paths', None)
-        if held is None: held = _held.paths = set()
+        if held is None:
+            held = _held.paths = set()
         if key in held:
             yield
             return
-        lease = FileLease(key + '.lock')
         held.add(key)
-        try: yield
+        try:
+            yield
         finally:
             held.remove(key)
-            lease.close()
 
 
-def locked(paths):
-    """Блокирует короткую операцию чтения/изменения; пути можно вычислить при вызове."""
+def locked(keys):
+    """Серверная сериализация по ключам: ключи можно вычислить при вызове."""
     def decorate(fn):
         @wraps(fn)
         def wrapped(*args, **kwargs):
             from contextlib import ExitStack
-            values = paths() if callable(paths) else paths
-            if isinstance(values, (str, Path)): values = [values]
+            values = keys() if callable(keys) else keys
+            if isinstance(values, (str, Path)):
+                values = [values]
             with ExitStack() as stack:
-                for path in sorted(set(str(Path(value).resolve()) for value in values)):
-                    stack.enter_context(file_lock(path))
+                for key in sorted(set(str(value) for value in values)):
+                    stack.enter_context(file_lock(key))
                 return fn(*args, **kwargs)
         return wrapped
     return decorate
-
-
-def read_json(path, default=None):
-    try:
-        with open(path, 'r', encoding='utf-8') as file: return json.load(file)
-    except FileNotFoundError:
-        return default
-
-
-def write_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(path):
-        fd, temporary = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as file:
-                json.dump(value, file, ensure_ascii=False, indent=2)
-                file.flush(); os.fsync(file.fileno())
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary): os.unlink(temporary)
