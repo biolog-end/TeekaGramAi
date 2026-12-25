@@ -153,12 +153,82 @@ class ModelAndMemoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir, \
              patch.object(sticker_ai, 'STICKER_AI_SETTINGS_FILE', str(Path(temp_dir) / 'settings.json')), \
              main.app.test_client() as client:
-            response = client.post('/api/stickers/describer_prompt', json={'system_prompt': 'Контекст аниме'})
+            response = client.post('/api/stickers/describer_prompt', json={
+                'system_prompt': 'Контекст аниме',
+                'model_name': 'gpt-5.4-mini',
+                'batch_size': 6,
+            })
             self.assertEqual(response.status_code, 200, response.get_json())
             self.assertEqual(sticker_ai.get_system_prompt(), 'Контекст аниме')
+            self.assertEqual(sticker_ai.get_settings()['model_name'], 'gpt-5.4-mini')
+            self.assertEqual(sticker_ai.get_settings()['batch_size'], 6)
+
+            bad = client.post('/api/stickers/describer_prompt', json={'batch_size': 999})
+            self.assertEqual(bad.status_code, 400)
+
             response = client.post('/api/stickers/describer_prompt', json={'reset': True})
             self.assertEqual(response.status_code, 200, response.get_json())
             self.assertEqual(response.get_json()['system_prompt'], sticker_ai.DEFAULT_DESCRIBER_SYSTEM_PROMPT)
+            # Сброс текста не затирает выбранную модель и размер пачки.
+            self.assertEqual(sticker_ai.get_settings()['model_name'], 'gpt-5.4-mini')
+            self.assertEqual(sticker_ai.get_settings()['batch_size'], 6)
+
+    def test_sticker_describer_custom_model_batch_size_and_live_progress(self):
+        entries = {
+            500 + idx: {'id': 500 + idx, 'access_hash': idx, 'message': object(), 'set_id': 77,
+                        'set_title': f'Pack {idx % 2}', 'set_short_name': f'p{idx % 2}', 'emoji': '😀'}
+            for idx in range(1, 6)
+        }
+        sticker_ai._discovery_cache[45] = {
+            'created_at': sticker_ai.time.monotonic(), 'limit': 100, 'entries': entries,
+        }
+        seen_batches = []
+        progress_events = []
+
+        async def fake_batch(batch, model_name, _tg, _prompt, _catalog, _refs, progress=None):
+            seen_batches.append((model_name, [item['id'] for item in batch]))
+            if progress:
+                progress('request', f'Попытка {model_name} (ключ #1)', model=model_name)
+            return ({item['id']: {'codename': f's_{item["id"]}', 'description': 'ок',
+                                  'pack_name': '', 'pack_description': ''} for item in batch},
+                    False, {'submitted': len(batch), 'requested': True, 'requests': 1, 'attempts': 1})
+
+        def fake_apply(described, _sources=None):
+            return {'applied': len(described),
+                    'stickers': [{'sticker_id': str(k)} for k in described],
+                    'packs': []}
+
+        def on_progress(phase, message, **details):
+            progress_events.append((phase, message, details))
+
+        try:
+            with patch.object(sticker_ai, '_refresh_reference_metadata',
+                              new=AsyncMock(return_value=({}, [], {}))), \
+                 patch.object(sticker_ai, '_reference_history', new=AsyncMock(return_value=[])), \
+                 patch.object(sticker_ai, '_describe_batch', side_effect=fake_batch), \
+                 patch.object(sticker_ai, '_apply_descriptions', side_effect=fake_apply), \
+                 patch('telegram_utils.load_sticker_db'):
+                result, error = asyncio.run(sticker_ai.describe_from_chat(
+                    45, 'gemini-3.5-flash-lite',
+                    candidate_ids=[str(k) for k in sorted(entries)],
+                    batch_size=2, explicit_model='gpt-5.4-mini', progress=on_progress))
+        finally:
+            sticker_ai._discovery_cache.pop(45, None)
+
+        self.assertIsNone(error)
+        self.assertEqual(result['model'], 'gpt-5.4-mini')
+        self.assertEqual(result['batch_size'], 2)
+        self.assertEqual(result['described'], 5)
+        self.assertEqual(seen_batches, [
+            ('gpt-5.4-mini', [501, 502]),
+            ('gpt-5.4-mini', [503, 504]),
+            ('gpt-5.4-mini', [505]),
+        ])
+        waiting = [ev for ev in progress_events if ev[0] == 'waiting']
+        self.assertTrue(any(ev[2].get('batch_index') == 2 and ev[2].get('batch_total') == 3
+                            and ev[2].get('model') == 'gpt-5.4-mini'
+                            and len(ev[2].get('items', [])) == 2 for ev in waiting))
+        self.assertTrue(any('ключ #1' in ev[2].get('detail', '') for ev in waiting))
 
     def test_temperature_reaches_provider_configs_without_breaking_reasoning(self):
         for value in (0, 2):
@@ -561,6 +631,31 @@ class ModelAndMemoryTests(unittest.TestCase):
             self.assertEqual(response.status_code, 400, response.get_json())
             self.assertIn('Сначала найдите', response.get_json()['message'])
 
+            bad_batch = client.post('/api/stickers/describe_from_chat/1000', json={
+                'limit': 50, 'candidate_ids': ['501'], 'batch_size': 0,
+            })
+            self.assertEqual(bad_batch.status_code, 400)
+
+        captured_describe = {}
+        def describe_bridge(coro, timeout=60):
+            captured_describe['coro_name'] = getattr(coro, '__name__', '')
+            coro.close()
+            return ({'found': 1, 'described': 1, 'quarantined': 0, 'model': 'gemini-3.5-flash-lite',
+                     'batch_size': 5, 'requests': 1, 'attempts': 1, 'media_sent': 1,
+                     'reference_examples': 0, 'errors': [], 'added_stickers': [], 'added_packs': []}, None)
+
+        with patch.object(web_routes, 'run_in_telegram_loop', side_effect=describe_bridge), \
+             main.app.test_client() as client:
+            ok_resp = client.post('/api/stickers/describe_from_chat/1000', json={
+                'limit': 50, 'candidate_ids': ['501'],
+                'model_name': 'gemini-3.5-flash-lite', 'batch_size': 5,
+                'batch_index': 2, 'batch_total': 4,
+            })
+            self.assertEqual(ok_resp.status_code, 200, ok_resp.get_json())
+            self.assertEqual(sticker_ai.get_settings()['model_name'], 'gemini-3.5-flash-lite')
+            self.assertEqual(sticker_ai.get_settings()['batch_size'], 5)
+            self.assertIn('пачка 5', ok_resp.get_json()['message'])
+
     def test_temperature_is_sent_to_responses_api_including_zero(self):
         fresh_state()
         ai_router.keys.add('openai', 'sk-proj-test')
@@ -667,7 +762,7 @@ class ModelAndMemoryTests(unittest.TestCase):
         for model in ('gemini-3.6-flash', 'gemma-4-26b-a4b-it', 'gemma-4-31b-it'):
             self.assertTrue(options[model]['free_tier'])
         self.assertEqual(options['gemma-4-31b-it']['tier'], 'light')
-        self.assertEqual(options['gemini-2.5-pro']['tier'], 'paid')
+        self.assertEqual(options['gemini-4-carbon']['tier'], 'paid')
         for model in ('gemini-3.1-flash-tts-preview', 'gemini-3.5-transcribe',
                       'gemini-robotics-er-2-preview', 'gemini-3.8-live'):
             self.assertFalse(gemini_models.is_text_model(model))
@@ -751,10 +846,10 @@ class ModelAndMemoryTests(unittest.TestCase):
         by_id = {item['id']: item for item in options}
         self.assertEqual({item['id'] for item in options if item['provider'] == 'gemini' and item['free_tier']},
                          {row['id'] for row in gemini_budget.free_models()})
-        for model in ('gpt-5.5', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'o1-mini'):
+        for model in ('gpt-5.5', 'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6.3-astra'):
             self.assertEqual(by_id[model]['tier'], 'paid')
             self.assertFalse(by_id[model]['free_tier'])
-        self.assertEqual(by_id['o3-mini']['tier'], 'light')
+        self.assertEqual(by_id['gpt-5.4-nano']['tier'], 'light')
         self.assertEqual(by_id['gemini-3.8-flash']['tier'], 'strong')
         self.assertEqual(by_id['gemini-3.5-flash-lite']['tier'], 'light')
         self.assertEqual(by_id['gemini-3-flash-preview']['tier'], 'strong')
@@ -946,8 +1041,13 @@ class ModelAndMemoryTests(unittest.TestCase):
 
         state = AutoChatState()
         progress = lambda *args, **kwargs: None
-        step = lambda history: bot_logic._auto_memory_step(
-            state, history, 'one', {}, 'Чат', -100, 'gemini-3.8-flash', {}, progress)
+
+        def step(history):
+            bot_logic._auto_memory_step(
+                state, history, 'one', {}, 'Чат', -100, 'gemini-3.8-flash', {}, progress)
+            if state.memory_job:
+                self.assertTrue(state.memory_job['done'].wait(5))
+
         with patch.object(bot_logic.character_utils, 'update_character_memory',
                           side_effect=[(None, 'quota'), ('память', None)]) as update:
             step(window([1, 2, 3]))
@@ -961,8 +1061,8 @@ class ModelAndMemoryTests(unittest.TestCase):
             self.assertEqual(update.call_count, 2)
             # Сжато окно 1-3; следующий раз - когда уйдёт 3, а не через одно сообщение.
             self.assertEqual([m['message_id'] for m in update.call_args.kwargs['chat_history']], [1, 2, 3])
-            self.assertEqual(state.memory_anchor, 3)
             step(window([3, 4, 5, 6]))
+            self.assertEqual(state.memory_anchor, 3)
             self.assertEqual(update.call_count, 2)
 
     def test_reply_context_fetches_at_most_three_ancestors(self):

@@ -235,7 +235,7 @@ class SendTests(TempFileCase):
             sent.append(value)
             return True, None
 
-        with patch.object(bot_logic, 'replace_standalone_sticker_names', side_effect=lambda t: t), \
+        with patch.object(bot_logic, 'replace_standalone_sticker_names', side_effect=lambda t, **kwargs: t), \
              patch.object(bot_logic.bot_menu, 'press', side_effect=press), \
              patch.object(bot_logic, 'send_telegram_message', side_effect=text_send), \
              patch.object(bot_logic, 'run_in_telegram_loop', side_effect=lambda coro, timeout=60: asyncio.run(coro)), \

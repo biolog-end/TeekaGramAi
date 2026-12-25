@@ -36,20 +36,25 @@ from settings_manager import (
     )
 import bot_menu
 import character_utils
+import decision_gate
+import media_shrink
 import settings_manager
 import model_fallbacks
 from character_lexicon import parse_lexicon_rules
 # shared_storage.locked больше не нужен: все R-M-W идут через
 # character_utils.update_character / settings_manager.update_chat_settings_for,
 # внутри которых SQLite сам гарантирует атомарность.
+import bot_logic
 from bot_logic import send_generated_reply
 import auto_control
 import scattered_chatting
 import scheduled_sends
+import whispers
 
 from telegram_utils import (
     get_chats,
     get_chat_info,
+    send_plain_message,
     get_formatted_history,
     run_in_telegram_loop,
     get_media_for_message,
@@ -224,6 +229,7 @@ def chat_page(chat_id):
 
     structured_stickers = structure_sticker_data(sticker_store.load())
     sticker_reference_examples = sticker_ai.reference_preview()
+    sticker_describer_settings = sticker_ai.get_settings()
     images_data = image_store.list_images()
 
     return render_template(
@@ -236,7 +242,10 @@ def chat_page(chat_id):
         history_error=history_error,
         sticker_prompt_text_for_js=sticker_prompt_text,
         structured_sticker_sets=structured_stickers,
-        sticker_describer_prompt=sticker_ai.get_system_prompt(),
+        sticker_describer_prompt=sticker_describer_settings['system_prompt'],
+        sticker_describer_settings=sticker_describer_settings,
+        sticker_batch_min=sticker_ai.MIN_BATCH_SIZE,
+        sticker_batch_max=sticker_ai.MAX_BATCH_SIZE,
         sticker_reference_examples=sticker_reference_examples,
         images_list=images_data,
         default_model_name=BASE_GEMENI_MODEL,
@@ -259,6 +268,8 @@ def chat_page(chat_id):
         voice_consent_phrase=voice_workshop.CONSENT_PHRASE,
         default_fallback_chain=ai_router.default_chain(),
         default_memory_chain=providers.memory_chain(),
+        decision_models=decision_gate.model_options(),
+        decision_default_model=decision_gate.model_name({}),
     )
 
 
@@ -333,6 +344,7 @@ def generate_reply(chat_id):
     if history_error:
         return fail(f'Ошибка получения истории: {history_error}', 500)
 
+    pending_whisper = whispers.get_whisper(chat_id)
     final_system_prompt = character_utils.get_full_prompt_for_character(
         character_id,
         chat_name=chat_info_data.get('name') if chat_info_data else str(chat_id),
@@ -344,6 +356,8 @@ def generate_reply(chat_id):
         inline_buttons=any(message.get('has_buttons') for message in history_data or []),
         bot_keyboard=bot_menu.buttons_text(chat_id),
         bot_commands=bot_menu.commands_text(chat_id),
+        whisper=pending_whisper['text'] if pending_whisper else '',
+        sticker_packs_prompt=decision_gate.sticker_packs_prompt(settings_for_generation),
     )
     if not history_data:
         # Пустой чат: пусть модель сама откроет разговор системным сообщением.
@@ -379,6 +393,8 @@ def generate_reply(chat_id):
         return fail(generation_error_message, 500)
 
     reply_to_send = generated_text.strip() if isinstance(generated_text, str) else ""
+    if pending_whisper:
+        whispers.clear_whisper(chat_id, expected_id=pending_whisper['id'])
     logging.info(f"Gemini успешно сгенерировал ответ для чата {chat_id}")
     events.publish('generation', {'state': 'done'}, chat_id=chat_id)
     events.publish('keys', key_pool.get_status())
@@ -609,8 +625,27 @@ def describe_from_chat_route(chat_id):
     except (TypeError, ValueError):
         return fail("Количество сообщений должно быть числом от 1 до 500.")
     settings = get_chat_settings(chat_id)
-    model_name = settings.get('model_name') or BASE_GEMENI_MODEL
+    chat_model_name = settings.get('model_name') or BASE_GEMENI_MODEL
     system_prompt = payload.get('system_prompt')
+    explicit_model = payload.get('model_name') if 'model_name' in payload else None
+    batch_size = None
+    if 'batch_size' in payload and payload.get('batch_size') not in (None, ''):
+        try:
+            batch_size = int(payload.get('batch_size'))
+        except (TypeError, ValueError):
+            return fail(f"Размер пачки должен быть числом от {sticker_ai.MIN_BATCH_SIZE} до {sticker_ai.MAX_BATCH_SIZE}.")
+        if not (sticker_ai.MIN_BATCH_SIZE <= batch_size <= sticker_ai.MAX_BATCH_SIZE):
+            return fail(f"Размер пачки должен быть от {sticker_ai.MIN_BATCH_SIZE} до {sticker_ai.MAX_BATCH_SIZE}.")
+    batch_index = None
+    batch_total = None
+    try:
+        if payload.get('batch_index') is not None:
+            batch_index = max(1, int(payload.get('batch_index')))
+        if payload.get('batch_total') is not None:
+            batch_total = max(1, int(payload.get('batch_total')))
+    except (TypeError, ValueError):
+        batch_index = batch_total = None
+
     reference_ids = payload.get('reference_ids')
     if not isinstance(reference_ids, list):
         reference_ids = None
@@ -619,25 +654,50 @@ def describe_from_chat_route(chat_id):
         return fail("Сначала найдите стикеры и передайте их список.")
     if not candidate_ids:
         return fail("Не загрузилось ни одного стикера. Нажмите «Найти стикеры» ещё раз.")
-    logging.info("AI-описание стикеров: чат %s, модель %s, кандидатов %s",
-                 chat_id, model_name, len(candidate_ids))
-    if system_prompt is not None:
+
+    if system_prompt is not None or explicit_model is not None or batch_size is not None:
         try:
-            system_prompt = sticker_ai.save_system_prompt(system_prompt)
+            saved = sticker_ai.save_settings(
+                system_prompt=system_prompt,
+                model_name=explicit_model,
+                batch_size=batch_size,
+            )
+            if system_prompt is not None:
+                system_prompt = saved['system_prompt']
         except ValueError as exc:
             return fail(str(exc))
 
+    effective_model = sticker_ai.resolve_model(chat_model_name, explicit_model=explicit_model)
+    effective_batch = sticker_ai.clamp_batch_size(
+        batch_size if batch_size is not None else sticker_ai.get_settings()['batch_size'])
+    logging.info("AI-описание стикеров: чат %s, модель %s, пачка %s, кандидатов %s",
+                 chat_id, effective_model, effective_batch, len(candidate_ids))
+
+    def publish_progress(phase, message, **details):
+        events.publish('sticker_describe', {
+            'phase': phase,
+            'message': message,
+            **details,
+        }, chat_id=chat_id)
+
     result, error = run_in_telegram_loop(
-        sticker_ai.describe_from_chat(chat_id, model_name, limit=limit,
+        sticker_ai.describe_from_chat(chat_id, chat_model_name, limit=limit,
                                       system_prompt=system_prompt,
                                       reference_ids=reference_ids,
-                                      candidate_ids=candidate_ids), timeout=300)
+                                      candidate_ids=candidate_ids,
+                                      batch_size=effective_batch,
+                                      explicit_model=explicit_model,
+                                      batch_index=batch_index,
+                                      batch_total=batch_total,
+                                      progress=publish_progress), timeout=300)
     if error:
+        publish_progress('error', str(error), model=effective_model,
+                         batch_index=batch_index or 1, batch_total=batch_total or 1)
         return fail(error, 500)
     message = (f"Найдено новых: {result['found']}; модели отправлено: {result.get('media_sent', 0)}; "
                f"эталонов: {result.get('reference_examples', 0)}; "
                f"успешных API-запросов: {result.get('requests', 0)}; описано: {result['described']} "
-               f"(модель {result.get('model', '-')}).")
+               f"(модель {result.get('model', '-')}, пачка {result.get('batch_size', effective_batch)}).")
     if result['found'] and not result.get('attempts'):
         message += " Запрос к модели не выполнялся: Telegram не отдал ни одного пригодного превью или файла."
     elif result.get('errors'):
@@ -648,14 +708,29 @@ def describe_from_chat_route(chat_id):
 
 
 def sticker_describer_prompt_route():
-    """Сохраняет или сбрасывает общий для инстансов системный текст описателя."""
+    """Сохраняет или сбрасывает общие для инстансов настройки и текст описателя."""
     payload = request.get_json(silent=True) or {}
     try:
-        prompt = (sticker_ai.reset_system_prompt() if payload.get('reset')
-                  else sticker_ai.save_system_prompt(payload.get('system_prompt')))
+        if payload.get('reset'):
+            sticker_ai.reset_system_prompt()
+            saved = sticker_ai.get_settings()
+        else:
+            batch_size = None
+            if 'batch_size' in payload and payload.get('batch_size') not in (None, ''):
+                try:
+                    batch_size = int(payload.get('batch_size'))
+                except (TypeError, ValueError):
+                    return fail(f"Размер пачки должен быть числом от {sticker_ai.MIN_BATCH_SIZE} до {sticker_ai.MAX_BATCH_SIZE}.")
+                if not (sticker_ai.MIN_BATCH_SIZE <= batch_size <= sticker_ai.MAX_BATCH_SIZE):
+                    return fail(f"Размер пачки должен быть от {sticker_ai.MIN_BATCH_SIZE} до {sticker_ai.MAX_BATCH_SIZE}.")
+            saved = sticker_ai.save_settings(
+                system_prompt=payload.get('system_prompt') if 'system_prompt' in payload else None,
+                model_name=payload.get('model_name') if 'model_name' in payload else None,
+                batch_size=batch_size,
+            )
     except ValueError as exc:
         return fail(str(exc))
-    return ok("Системный текст описателя сохранён.", system_prompt=prompt)
+    return ok("Настройки описателя сохранены.", **saved)
 
 
 def update_sticker_status(chat_id):
@@ -679,11 +754,13 @@ def update_sticker_status(chat_id):
 
 def sticker_prompt_route(chat_id):
     """Текущий текст промпта стикеров активного персонажа - для кнопки «Скопировать»."""
-    character_id = get_chat_settings(chat_id).get('active_character_id')
+    settings = get_chat_settings(chat_id)
+    character_id = settings.get('active_character_id')
     if not character_id:
         return ok(text="")
     character = character_utils.get_character(character_id) or {}
-    text = generate_sticker_prompt(character.get('enabled_sticker_packs', []))
+    text = generate_sticker_prompt(character.get('enabled_sticker_packs', []),
+                                   packs_prompt=decision_gate.sticker_packs_prompt(settings))
     return ok(text=text or "")
 
 
@@ -913,18 +990,44 @@ def _read_advanced_settings_form():
         'voice_record_break_chance': max(0.0, min(1.0, float(form.get('voice_record_break_chance', 0.3)))),
         'voice_record_break_s_min': max(0.0, float(form.get('voice_record_break_s_min', 1.0))),
         'voice_record_break_s_max': max(0.0, float(form.get('voice_record_break_s_max', 4.0))),
-        'calls_live_model': (form.get('calls_live_model') or 'gemini-3.8-live').strip(),
+        'calls_live_model': (form.get('calls_live_model') or calls.DEFAULT_LIVE_MODEL).strip(),
+        'calls_video_enabled': flag('calls_video_enabled'),
+        'calls_outgoing_video': flag('calls_outgoing_video'),
+        'calls_video_fps': max(0.2, min(2.0, float(form.get('calls_video_fps') or 1.0))),
+        'calls_duplex_thinking_level': ('low' if (form.get('calls_duplex_thinking_level') or '').strip().lower() == 'low' else 'medium'),
+        'calls_duplex_proactive_video': flag('calls_duplex_proactive_video'),
+        'calls_duplex_proactive_audio': flag('calls_duplex_proactive_audio'),
         'calls_phone_prompt': form.get('calls_phone_prompt', ''),
+        'calls_hang_up_prompt': form.get('calls_hang_up_prompt', ''),
         'calls_save_recording': flag('calls_save_recording'),
         'calls_memory_log': flag('calls_memory_log'),
         'calls_memory_transcript': flag('calls_memory_transcript'),
+        'calls_memory_summary_prompt': form.get('calls_memory_summary_prompt', ''),
         'calls_max_duration_s': max(10, int(form.get('calls_max_duration_s', 300))),
         'calls_silence_timeout_s': max(0, int(form.get('calls_silence_timeout_s', 30))),
+        'calls_silence_nudge_s': max(0, min(600, int(form.get('calls_silence_nudge_s') or 0))),
+        'calls_silence_nudge_text': (form.get('calls_silence_nudge_text') or '...').strip() or '...',
         # 0 - наследовать от num_messages_to_fetch; это не отключение, таких звонков нет.
         'calls_history_recent_messages': max(0, min(200, int(form.get('calls_history_recent_messages') or 0))),
         'calls_reply_pause_ms': max(100, min(3000, int(form.get('calls_reply_pause_ms', 500)))),
         'calls_barge_in_ms': max(0, min(3000, int(form.get('calls_barge_in_ms', 400)))),
         'calls_speech_rms': max(50, min(5000, int(form.get('calls_speech_rms', 300)))),
+        # Групповые голосовые чаты (войс-чаты)
+        'group_calls_auto_join': flag('group_calls_auto_join'),
+        'group_calls_auto_start': flag('group_calls_auto_start'),
+        'group_calls_video_enabled': flag('group_calls_video_enabled'),
+        'group_calls_identify_speakers': flag('group_calls_identify_speakers'),
+        'group_calls_prompt': form.get('group_calls_prompt', ''),
+        'group_calls_speech_rms': max(50, min(5000, int(form.get('group_calls_speech_rms', 450)))),
+        'group_calls_noise_gate': flag('group_calls_noise_gate'),
+        'group_calls_reply_pause_ms': max(100, min(5000, int(form.get('group_calls_reply_pause_ms', 900)))),
+        'group_calls_barge_in_ms': max(0, min(5000, int(form.get('group_calls_barge_in_ms', 600)))),
+        'group_calls_vad_sensitivity': ('high' if (form.get('group_calls_vad_sensitivity') or '').strip().lower() == 'high' else 'low'),
+        'group_calls_max_duration_s': max(0, int(form.get('group_calls_max_duration_s', 1800))),
+        'group_calls_silence_timeout_s': max(0, int(form.get('group_calls_silence_timeout_s', 0))),
+        'group_calls_silence_nudge_s': max(0, min(600, int(form.get('group_calls_silence_nudge_s') or 0))),
+        **decision_gate.read_form(form, previous_settings),
+        **media_shrink.read_form(form, previous_settings),
     }
 
 
@@ -1061,7 +1164,7 @@ def set_chat_model_route(chat_id):
 
     retired = providers.is_retired(model_name)
     if retired:
-        return ok(f"Модель сохранена, но она не работает: {retired}", model_name=model_name)
+        return ok(f"Модель сохранена, но её больше нет - ответы пойдут через замену. {retired}", model_name=model_name)
     return ok(f"Модель для чата: {model_name or 'по умолчанию'}.", model_name=model_name)
 
 
@@ -1075,7 +1178,7 @@ def list_models_route():
               default=BASE_GEMENI_MODEL,
               defaults={'gemini': BASE_GEMENI_MODEL, 'openai': openai_models.DEFAULT_MODEL},
               providers=key_pool.get_status()['providers'],
-              retired=gemini_models.RETIRED_MODELS,
+              retired={**gemini_models.RETIRED_MODELS, **openai_models.RETIRED_MODELS},
               catalog_updated=gemini_models.CATALOG_UPDATED)
 
 
@@ -1328,6 +1431,11 @@ def save_character(character_id, chat_id):
             if not _is_memory_model(memory_model):
                 return fail(f"«{memory_model}» не подходит для памяти: выберите текстовую модель из списка.")
 
+    try:
+        memory_compress_every = max(0, int(request.form.get('memory_compress_every') or 0))
+    except ValueError:
+        return fail("«Сжимать раз в N пополнений» - нужно целое число.")
+
     memory_prompt_base = request.form.get('memory_prompt_base')
     result = {'memory_prompt': ''}
 
@@ -1335,9 +1443,17 @@ def save_character(character_id, chat_id):
         if memory_chain is not None:
             record['memory_model_chain'] = memory_chain
             record['memory_model_name'] = memory_chain[0] if memory_chain else ''
+        if 'memory_compress_present' in request.form:
+            record['memory_compress_every'] = memory_compress_every
+            record['memory_write_decision'] = \
+                request.form.get('memory_write_decision') in ('true', 'on', '1')
+            record['memory_compress_decision'] = \
+                request.form.get('memory_compress_decision') in ('true', 'on', '1')
         for field in ('character_name', 'personality_prompt', 'memory_prompt',
                       'system_commands_prompt', 'memory_update_prompt', 'buttons_prompt',
-                      'dm_commands_prompt', 'keyboard_prompt', 'bot_commands_prompt'):
+                      'dm_commands_prompt', 'keyboard_prompt', 'bot_commands_prompt',
+                      'memory_write_decision_prompt', 'memory_compress_prompt',
+                      'memory_compress_decision_prompt'):
             if field not in request.form:
                 continue
             key = 'name' if field == 'character_name' else field
@@ -1573,15 +1689,19 @@ def voices_draft_route(chat_id):
 def calls_live_models_route():
     """Live-модели Gemini из каталога gemini_budget (dropdown в табе «Звонки»)."""
     try:
+        import ai_router
         import gemini_budget as gb
         models = [{
             'id': m.get('id'),
             'label': m.get('label'),
             'status': m.get('status'),
+            'note': m.get('note') or '',
+            'duplex': ai_router.is_duplex_model(m.get('id') or ''),
+            'limits': m.get('limits'),
         } for m in gb.models(task='live')]
     except Exception as exc:
-        return jsonify({'models': [], 'error': str(exc)})
-    return jsonify({'models': models, 'default': 'gemini-3.8-live'})
+        return jsonify({'models': [], 'error': str(exc), 'default': calls.DEFAULT_LIVE_MODEL})
+    return jsonify({'models': models, 'default': calls.DEFAULT_LIVE_MODEL})
 
 
 def calls_voice_sample_route(voice):
@@ -1603,7 +1723,7 @@ def calls_voice_sample_route(voice):
         try:
             result = ai_router.generate(
                 prompt='Привет! Это пример моего голоса - так я буду звучать во время звонков.',
-                model='gemini-3.8-live', audio=True, voice=name)
+                model=calls.DEFAULT_LIVE_MODEL, audio=True, voice=name)
             result.save(path)
         except Exception as exc:
             logging.exception('[calls] voice sample generation failed')
@@ -1627,28 +1747,81 @@ def calls_start_route(chat_id):
     if not calls.is_available():
         return fail(calls.unavailable_reason() or 'Звонки недоступны.')
     settings = get_chat_settings(chat_id)
+    # Звонок-напоминание: {"speaker": "character"|"alarm", "reason": "...", "mode": "live"|"audio"}.
+    body = request.get_json(silent=True) or {}
+    speaker = body.get('speaker')
     character_id = settings.get('active_character_id')
-    if not character_id:
+    character_data = character_utils.get_character(character_id) if character_id else None
+    opening = ''
+    playback_pcm = b''
+    if speaker:
+        settings, character_data, opening, speaker = calls.reminder_call_profile(
+            settings, character_data, speaker, body.get('reason'))
+        if body.get('mode') == 'audio':
+            settings = dict(settings, calls_barge_in_ms=0)
+            try:
+                playback_pcm = calls.reminder_audio(settings, speaker, body.get('reason'))
+            except Exception as exc:
+                logging.exception('[calls] reminder TTS failed')
+                return fail(f'Не удалось озвучить напоминание: {exc}', 500)
+    elif not character_id:
         return fail('Сначала выберите персонажа для чата.')
-    character_data = character_utils.get_character(character_id)
-    if character_data is None:
+    elif character_data is None:
         return fail('Персонаж не найден.')
     chat_info, _ = run_in_telegram_loop(get_chat_info(chat_id))
     peer_name = (chat_info or {}).get('name', '')
+    video_flag = body.get('video')
+    use_video = False if speaker else (bool(video_flag) if video_flag is not None else bool(settings.get('calls_outgoing_video', False)))
 
     ok_flag, error = run_in_telegram_loop(calls.start_outgoing_async(
-        chat_id, settings, character_data, peer_name), timeout=90)
+        chat_id, settings, character_data, peer_name, opening=opening, playback_pcm=playback_pcm,
+        video=use_video), timeout=90)
     if not ok_flag:
         return fail(error or 'Не удалось начать звонок.')
-    return ok('Звонок инициирован.', call=calls.get_state(chat_id))
+    msg = ('Бот подключился к голосовому чату.' if chat_id < 0
+           else ('Видеозвонок инициирован.' if use_video else 'Звонок инициирован.'))
+    return ok(msg, call=calls.get_state(chat_id), speaker=speaker)
+
+
+def resolve_user_route():
+    """Найти пользователя по @username: {id, name}."""
+    username = (request.args.get('username') or '').strip().lstrip('@')
+    if not username:
+        return fail('Нужен username.')
+    chat_info, error = run_in_telegram_loop(get_chat_info(username))
+    if not chat_info:
+        return fail(error or 'Пользователь не найден.', code=404)
+    return ok(id=chat_info['id'], name=chat_info['name'])
+
+
+def recent_chats_route():
+    """Последние диалоги аккаунта: [{id, name, is_group}]."""
+    limit = min(max(request.args.get('limit', 15, type=int), 1), 50)
+    chats, error = run_in_telegram_loop(get_chats(limit=limit), timeout=30)
+    if error:
+        return fail(error, 503)
+    return ok(chats=[{'id': c['id'], 'name': c['name'], 'is_group': c['is_group']} for c in chats])
+
+
+def send_text_route():
+    """Отправить простой текст: {"chat_id": int} или {"username": "..."}, плюс "text"."""
+    body = request.get_json(silent=True) or {}
+    target = body.get('chat_id') or (body.get('username') or '').strip().lstrip('@')
+    text = (body.get('text') or '').strip()
+    if not target or not text:
+        return fail('Нужны получатель и текст.')
+    chat_info, error = run_in_telegram_loop(send_plain_message(target, text))
+    if not chat_info:
+        return fail(error or 'Не удалось отправить.', 404)
+    return ok(id=chat_info['id'], name=chat_info['name'])
 
 
 def calls_discard_route(chat_id):
-    """Положить трубку."""
+    """Положить трубку или выйти из голосового чата."""
     ok_flag, error = run_in_telegram_loop(calls.discard_async(chat_id, reason='user'), timeout=15)
     if not ok_flag:
         return fail(error or 'Не удалось завершить звонок.')
-    return ok('Звонок завершён.')
+    return ok('Вышли из голосового чата.' if chat_id < 0 else 'Звонок завершён.')
 
 
 def calls_transcript_route(call_id):
@@ -1657,3 +1830,30 @@ def calls_transcript_route(call_id):
     if payload is None:
         return fail('Транскрипт не найден.', 404)
     return jsonify(payload)
+
+
+def whisper_get_route(chat_id):
+    """Текущий ожидающий шёпот для чата."""
+    return ok(whisper=whispers.get_whisper(chat_id))
+
+
+def whisper_set_route(chat_id):
+    """Задать (или очистить пустым текстом) одноразовый шёпот для следующего ответа в чате."""
+    data = request.get_json(silent=True) or {}
+    text = str(data.get('text', '')).strip()
+    if not text:
+        whispers.clear_whisper(chat_id)
+        return ok('Шёпот сброшен.', whisper=None)
+    item = whispers.set_whisper(chat_id, text)
+    triggered = False
+    if data.get('send_now'):
+        triggered = bot_logic.queue_special_turn(chat_id, 'whisper', '')
+    msg = ('Прошептали персонажу — уже пишет ответ.' if triggered
+           else 'Прошептали персонажу — учтёт в следующем ответе.')
+    return ok(msg, whisper=item, triggered=triggered)
+
+
+def whisper_clear_route(chat_id):
+    """Сбросить ожидающий шёпот для чата."""
+    whispers.clear_whisper(chat_id)
+    return ok('Шёпот сброшен.', whisper=None)

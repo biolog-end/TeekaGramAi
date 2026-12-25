@@ -25,7 +25,13 @@ class FakePytg:
 
     def __init__(self):
         self.frames = []
+        self.video_frames = []
         self.left = []
+        self.left_close = []
+        self.play_configs = []
+        self.play_streams = []
+        self.record_streams = []
+        self.play_error = None
         self.ringing = {777}
         self.dialed = []
 
@@ -36,33 +42,50 @@ class FakePytg:
 
     async def play(self, chat_id, stream, config=None):
         await asyncio.sleep(0)
-        if chat_id not in self.ringing:
+        self.play_configs.append((chat_id, config))
+        self.play_streams.append((chat_id, stream))
+        if self.play_error is not None:
+            raise self.play_error
+        if chat_id > 0 and chat_id not in self.ringing:
             await self._app.request_call(chat_id, b'', None, False)
 
     async def record(self, chat_id, stream):
         await asyncio.sleep(0)
+        self.record_streams.append((chat_id, stream))
 
     async def send_frame(self, chat_id, device, data, info=None):
-        self.frames.append((time.perf_counter(), bytes(data)))
+        if device == calls.Device.CAMERA:
+            self.video_frames.append((time.perf_counter(), bytes(data), info))
+        else:
+            self.frames.append((time.perf_counter(), bytes(data)))
 
     async def leave_call(self, chat_id, close=False):
         await asyncio.sleep(0)
         self.left.append(chat_id)
+        self.left_close.append((chat_id, close))
 
 
 class FakeLive:
     """events: dict - событие, число - пауза перед следующим (генератор крутится в executor)."""
 
-    def __init__(self, events=()):
+    def __init__(self, events=(), *, supports_text_input=True):
         self._events = list(events)
         self.closed = False
         self.audio = []
+        self.videos = []
+        self.texts = []
+        self.text_calls = []
+        self.supports_text_input = supports_text_input
 
     def start(self):
         pass
 
     def send_text(self, text, end_of_turn=True):
-        pass
+        self.texts.append(text)
+        self.text_calls.append((text, end_of_turn))
+
+    def send_video(self, data, mime_type='image/jpeg', stream_id=None):
+        self.videos.append((bytes(data), mime_type, stream_id))
 
     def events(self):
         for item in self._events:
@@ -277,6 +300,65 @@ class LiveConfigTests(unittest.TestCase):
         self.assertEqual(vad.start_of_speech_sensitivity, calls.genai_types.StartSensitivity.START_SENSITIVITY_LOW)
 
 
+class HangUpTests(CallsTestCase):
+    """Модель кладёт трубку функцией hang_up."""
+
+    def tools_for(self, chat_id, settings):
+        captured = {}
+
+        def fake_session(client, model, config, idle_s=120):
+            captured['config'] = config
+
+        with patch.object(calls, '_pick_gemini_key', return_value='k'), \
+                patch.object(calls.ai_router, 'client_for', return_value=None), \
+                patch.object(calls.ai_router, 'LiveStreamSession', fake_session):
+            calls._build_live_session(chat_id, settings, {})
+        tools = captured['config'].tools or []
+        return [decl.name for tool in tools for decl in tool.function_declarations or []]
+
+    def test_tool_declared_only_with_prompt_and_only_in_private_calls(self):
+        prompt = {'calls_hang_up_prompt': 'Клади трубку, когда попрощались.'}
+        self.assertEqual(self.tools_for(1, prompt), [calls.HANG_UP_TOOL])
+        self.assertEqual(self.tools_for(1, {'calls_hang_up_prompt': '  '}), [])
+        self.assertEqual(self.tools_for(-100, prompt), [])
+
+    def test_prompt_reaches_system_instruction(self):
+        text = calls._build_phone_prompt(1, {'calls_hang_up_prompt': 'Клади трубку сам.'}, {})
+        self.assertIn('Клади трубку сам.', text)
+        self.assertNotIn('Клади трубку сам.', calls._build_phone_prompt(-100, {'calls_hang_up_prompt': 'Клади трубку сам.'}, {}))
+        self.assertEqual(settings_manager.DEFAULT_CHAT_SETTINGS['calls_hang_up_prompt'], calls.DEFAULT_HANG_UP_PROMPT)
+
+    def test_goodbye_is_played_before_hanging_up(self):
+        goodbye = sine(calls.GEMINI_OUT_SAMPLE_RATE, 0.3)
+
+        async def scenario():
+            session = make_session()
+            session._pacer_task = asyncio.create_task(session._pace_output())
+            await session._handle_live_event({'type': 'audio', 'data': goodbye})
+            await session._handle_live_event({'type': 'tool_call', 'calls': [
+                {'id': 'c1', 'name': calls.HANG_UP_TOOL, 'args': {}}]})
+            self.assertFalse(session._closed)
+            await asyncio.wait_for(session._hang_up_task, 5)
+            return session
+
+        session = asyncio.run(scenario())
+        self.assertEqual(session.ended_reason, 'bot_hung_up')
+        self.assertNotIn(session.chat_id, calls._sessions)
+        self.assertEqual(calls._pytg_app.left, [session.chat_id])
+        voiced = [data for _, data in calls._pytg_app.frames if any(data)]
+        self.assertEqual(len(voiced), 30)
+
+    def test_other_functions_are_ignored(self):
+        async def scenario():
+            session = make_session()
+            await session._handle_live_event({'type': 'tool_call', 'calls': [{'id': 'c1', 'name': 'x', 'args': {}}]})
+            return session
+
+        session = asyncio.run(scenario())
+        self.assertIsNone(session._hang_up_task)
+        self.assertFalse(session._closed)
+
+
 class NoCallbackTests(CallsTestCase):
     """Входящий сбросили, пока бот брал трубку, - бот не должен набирать в ответ."""
 
@@ -430,10 +512,17 @@ class ArtifactLookupTests(CallsTestCase):
 class MemoryLogTests(unittest.TestCase):
     """Что уходит в память персонажа после отбоя."""
 
-    def _run(self, transcript, peer_name='Соня', direction='incoming'):
+    def setUp(self):
+        import character_utils
+        self.model = patch.object(character_utils, 'generate_chat_reply_original',
+                                  return_value=(None, 'нет сети')).start()
+        self.addCleanup(patch.stopall)
+
+    def _run(self, transcript, peer_name='Соня', direction='incoming', **settings):
         import character_utils
         session = calls.CallSession(chat_id=777, direction=direction, peer_name=peer_name,
-                                    settings={'active_character_id': 'c1'}, character_data={})
+                                    settings={'active_character_id': 'c1', **settings},
+                                    character_data={})
         session.started_at = time.time() - 60
         session.ended_at = time.time()
         session._transcript = transcript
@@ -445,16 +534,47 @@ class MemoryLogTests(unittest.TestCase):
 
     def test_includes_peer_and_direction(self):
         text = self._run([{'role': 'user', 'text': 'Алло?'},
-                          {'role': 'assistant', 'text': 'Привет!'}])
+                          {'role': 'assistant', 'text': 'Привет!'}], calls_memory_summary_prompt='')
         self.assertIn('📞 звонок', text)
         self.assertIn('тебе позвонил(а) Соня', text)
         self.assertIn('Соня: Алло?', text)
         self.assertIn('Боб: Привет!', text)
+        self.model.assert_not_called()
+
+    def test_summary_by_memory_models(self):
+        self.model.return_value = ('Соня звала  гулять\nв субботу.', None)
+        lines = [{'role': 'user', 'text': 'Алло?'}, {'role': 'assistant', 'text': 'Привет!'}] * 5
+        text = self._run(lines, calls_memory_summary_prompt='Ты {name}, звонил(а) {peer}.')
+        self.assertTrue(text.endswith('тебе позвонил(а) Соня]: Соня звала гулять в субботу.'))
+        kwargs = self.model.call_args.kwargs
+        self.assertEqual(kwargs['system_prompt'], 'Ты Боб, звонил(а) Соня.')
+        request = kwargs['chat_history'][0]['parts'][0]['text']
+        self.assertIn('📞 звонок', request)
+        self.assertEqual(request.count('Соня: Алло?'), 5)
+
+    def test_summary_failure_writes_header_only(self):
+        text = self._run([{'role': 'user', 'text': 'Алло?'}, {'role': 'assistant', 'text': 'Привет!'}])
+        self.assertTrue(text.endswith('тебе позвонил(а) Соня]'))
+        self.assertNotIn('Алло', text)
 
     def test_outgoing_direction(self):
         text = self._run([{'role': 'user', 'text': 'Да.'},
                           {'role': 'assistant', 'text': 'Привет!'}], direction='outgoing')
         self.assertIn('ты позвонил Соня', text)
+        self.assertNotIn('трубку', text)
+
+    def test_bot_hung_up_is_remembered(self):
+        import character_utils
+        session = calls.CallSession(chat_id=777, direction='incoming', peer_name='Соня',
+                                    settings={'active_character_id': 'c1'}, character_data={})
+        session.started_at, session.ended_at = time.time() - 60, time.time()
+        session.ended_reason = 'bot_hung_up'
+        session._transcript = [{'role': 'user', 'text': 'Пока!'}, {'role': 'assistant', 'text': 'Давай.'}]
+        chars = {'c1': {'name': 'Боб', 'memory_prompt': ''}}
+        with patch.object(character_utils, 'load_characters', return_value=chars), \
+                patch.object(character_utils, 'save_characters') as save:
+            calls._log_to_character_memory(session)
+        self.assertIn('тебе позвонил(а) Соня, ты положил(а) трубку]', save.call_args[0][0]['c1']['memory_prompt'])
 
     def test_empty_transcript_not_logged(self):
         text = self._run([])
@@ -491,6 +611,28 @@ class MemoryLogTests(unittest.TestCase):
     def test_transcript_disabled_still_writes_empty_calls(self):
         text = self._run_without_transcript([])
         self.assertIn('📞 звонок', text)
+
+    def test_group_voice_chat_memory_log_format(self):
+        import character_utils
+        session = calls.CallSession(chat_id=-100777, direction='group', peer_name='ОВЕРЧЕССНИКИ',
+                                    settings={'active_character_id': 'c1',
+                                              'calls_memory_summary_prompt': ''},
+                                    character_data={})
+        session.started_at = time.time() - 75
+        session.ended_at = time.time()
+        session._transcript = [{'role': 'user', 'speaker': 'Саша', 'text': 'Всем привет'},
+                               {'role': 'user', 'text': 'Ага'},
+                               {'role': 'assistant', 'text': 'Здарова!'}]
+        chars = {'c1': {'name': 'Махир', 'memory_prompt': ''}}
+        with patch.object(character_utils, 'load_characters', return_value=chars), \
+                patch.object(character_utils, 'save_characters') as save:
+            calls._log_to_character_memory(session)
+        logged = save.call_args[0][0]['c1']['memory_prompt']
+        self.assertIn('📞 войс-чат', logged)
+        self.assertIn('группа «ОВЕРЧЕССНИКИ»', logged)
+        self.assertIn('Саша: Всем привет', logged)
+        self.assertIn('Участники: Ага', logged)
+        self.assertIn('Махир: Здарова!', logged)
 
 
 class PromptAndHistoryTests(unittest.TestCase):
@@ -571,6 +713,418 @@ class AcceptFromAllTests(unittest.TestCase):
     def test_accept_from_all_takes_the_call(self):
         self.assertEqual(self._handle({'calls_enabled': False, 'calls_accept_from_all': True,
                                         'active_character_id': 'c1'}), [777])
+
+
+class SilenceNudgeTests(CallsTestCase):
+    """Пинг тишины в обычном звонке («...») и корректный таймаут при реальной тишине."""
+
+    def test_sends_ellipsis_after_silence_even_with_silent_pcm_frames(self):
+        live = FakeLive()
+
+        async def scenario():
+            session = make_session(live=live)
+            session.settings['calls_silence_nudge_s'] = 0.15
+            session.settings['calls_silence_timeout_s'] = 0
+            session._watchdog_poll_s = 0.05
+            session._last_voice_activity = time.time()
+            session._last_turn_activity = session._last_voice_activity
+            session._watchdog_task = asyncio.create_task(session._watchdog())
+            # Поступают пустые/тихие PCM-фреймы (ниже порога RMS) — они не должны сбрасывать тишину!
+            quiet = sine(48000, 0.01, amp=40)
+            for _ in range(8):
+                session.on_user_pcm(quiet)
+                await asyncio.sleep(0.03)
+            await session.close('user')
+
+        asyncio.run(scenario())
+        self.assertGreaterEqual(len(live.texts), 1)
+        self.assertEqual(live.texts[0], '...')
+
+    def test_does_not_nudge_while_bot_is_speaking_and_respects_silence_timeout(self):
+        live = FakeLive()
+
+        async def scenario():
+            session = make_session(live=live)
+            session.settings['calls_silence_nudge_s'] = 0.1
+            session.settings['calls_silence_timeout_s'] = 0.35
+            session.settings['calls_silence_nudge_text'] = 'ау...'
+            session._watchdog_poll_s = 0.05
+            session._last_voice_activity = time.time()
+            session._last_turn_activity = session._last_voice_activity
+            session._turn_open = True
+            session._watchdog_task = asyncio.create_task(session._watchdog())
+            await asyncio.sleep(0.15)
+            during_speaking = list(live.texts)
+            session._turn_open = False
+            await asyncio.wait_for(session._watchdog_task, 2)
+            return session, during_speaking
+
+        session, during_speaking = asyncio.run(scenario())
+        self.assertEqual(during_speaking, [])
+        self.assertIn('ау...', live.texts)
+        self.assertEqual(session.ended_reason, 'silence')
+
+    def test_prompt_mentions_nudge_cue_when_enabled(self):
+        prompt = calls._build_phone_prompt(1, {'calls_phone_prompt': 'Правило.',
+                                               'calls_silence_nudge_s': 10,
+                                               'calls_silence_nudge_text': '...'}, {})
+        self.assertIn('«...»', prompt)
+        self.assertIn('собеседник молчит', prompt)
+
+
+class GroupVoiceChatTests(CallsTestCase):
+    """Групповые голосовые чаты: вход, GroupCallConfig, close=False, микшер, шумодав, отдельные пороги."""
+
+    def test_join_and_leave_group_voice_chat(self):
+        live = FakeLive()
+        group_id = -1003986598731
+
+        async def scenario():
+            with patch.object(calls, 'is_available', return_value=True), \
+                    patch.object(calls, '_build_live_session', return_value=live), \
+                    patch.object(calls.CallSession, '_fetch_recent_history', return_value=''):
+                ok, err = await calls.start_outgoing_async(
+                    group_id, {'group_calls_auto_start': False}, {}, peer_name='ОВЕРЧЕССНИКИ')
+                snap = calls.get_state(group_id)
+                await calls.discard_async(group_id)
+            return ok, err, snap
+
+        ok, err, snap = asyncio.run(scenario())
+        self.assertTrue(ok, err)
+        self.assertIsNone(err)
+        self.assertTrue(snap['is_group'])
+        self.assertEqual(snap['direction'], 'group')
+        self.assertEqual(snap['status'], 'active')
+        # Передан GroupCallConfig (не CallConfig), бот не начинает сам с «ты набрал сам»,
+        # а при выходе close=False чтобы не закрыть войс-чат для всей группы.
+        self.assertEqual(len(calls._pytg_app.play_configs), 1)
+        self.assertIsInstance(calls._pytg_app.play_configs[0][1], calls.GroupCallConfig)
+        self.assertFalse(calls._pytg_app.play_configs[0][1].auto_start)
+        self.assertEqual(live.texts, [])
+        self.assertEqual(calls._pytg_app.left_close, [(group_id, False)])
+
+    def test_no_active_group_call_returns_friendly_error(self):
+        group_id = -100123456
+        calls._pytg_app.play_error = calls.NoActiveGroupCall()
+
+        async def scenario():
+            with patch.object(calls, 'is_available', return_value=True), \
+                    patch.object(calls, '_build_live_session', return_value=FakeLive()), \
+                    patch.object(calls.CallSession, '_fetch_recent_history', return_value=''):
+                return await calls.start_outgoing_async(group_id, {}, {}, peer_name='Тест')
+
+        ok, err = asyncio.run(scenario())
+        self.assertFalse(ok)
+        self.assertIn('нет активного голосового чата', err)
+        self.assertNotIn(group_id, calls._sessions)
+
+    def test_closed_voice_chat_event_closes_group_session(self):
+        group_id = -100999
+
+        async def scenario():
+            session = make_session(chat_id=group_id)
+            await calls._on_chat_update(calls.ChatUpdate(group_id, calls.ChatUpdate.Status.CLOSED_VOICE_CHAT))
+            return session
+
+        session = asyncio.run(scenario())
+        self.assertEqual(session.ended_reason, 'voice_chat_closed')
+        self.assertNotIn(group_id, calls._sessions)
+
+    def test_mix_incoming_frames_combines_simultaneous_speakers(self):
+        a = np.full(480, 10000, dtype=np.int16).tobytes()
+        b = np.full(480, 15000, dtype=np.int16).tobytes()
+        mixed = calls._mix_incoming_frames([
+            calls.Frame(101, a, calls.Frame.Info()),
+            calls.Frame(202, b, calls.Frame.Info()),
+        ])
+        self.assertEqual(len(mixed), 1)
+        arr = np.frombuffer(mixed[0], dtype=np.int16)
+        self.assertTrue(np.all(arr == 25000))
+
+        # Один ssrc (последовательные фреймы) не склеивается в один слот.
+        seq = calls._mix_incoming_frames([
+            calls.Frame(101, a, calls.Frame.Info()),
+            calls.Frame(101, b, calls.Frame.Info()),
+        ])
+        self.assertEqual(len(seq), 2)
+
+    def test_group_noise_gate_and_separate_thresholds(self):
+        live = FakeLive()
+        session = make_session(chat_id=-100555, live=live)
+        session.settings.update({
+            'calls_speech_rms': 100,          # личный порог ниже
+            'group_calls_speech_rms': 800,    # групповой порог выше
+            'group_calls_noise_gate': True,
+            'group_calls_barge_in_ms': 200,
+        })
+        # Шум амплитудой 300 (RMS ~212) — выше личного порога, но ниже группового (800).
+        noise = sine(48000, 0.01, amp=300)
+        for _ in range(5):
+            session.on_user_pcm(noise)
+        # Шумодав заглушил все фреймы в ноль перед отправкой в Live.
+        self.assertTrue(all(not any(chunk) for chunk in live.audio))
+
+        # Громкая речь (амплитуда 4000, RMS ~2828) открывает gate и проходит в Live.
+        live.audio.clear()
+        voice = sine(48000, 0.01, amp=4000)
+        for _ in range(5):
+            session.on_user_pcm(voice)
+        self.assertTrue(any(any(chunk) for chunk in live.audio))
+
+    def test_group_live_config(self):
+        captured = {}
+
+        def fake_session(client, model, config, idle_s=120):
+            captured['config'] = config
+
+        with patch.object(calls, '_pick_gemini_key', return_value='k'), \
+                patch.object(calls.ai_router, 'client_for', return_value=None), \
+                patch.object(calls.ai_router, 'LiveStreamSession', fake_session):
+            calls._build_live_session(-100777, {
+                'calls_reply_pause_ms': 400,
+                'group_calls_reply_pause_ms': 1100,
+                'group_calls_vad_sensitivity': 'high',
+                'group_calls_prompt': 'Групповое правило.',
+            }, {}, peer_name='ОВЕРЧЕССНИКИ')
+        vad = captured['config'].realtime_input_config.automatic_activity_detection
+        self.assertEqual(vad.silence_duration_ms, 1100)
+        self.assertEqual(vad.start_of_speech_sensitivity, calls.genai_types.StartSensitivity.START_SENSITIVITY_HIGH)
+        self.assertIn('Групповое правило.', captured['config'].system_instruction)
+        self.assertIn('ОВЕРЧЕССНИКИ', captured['config'].system_instruction)
+
+    def test_identifies_speakers_by_ssrc_and_tags_transcript(self):
+        live = FakeLive()
+        session = make_session(chat_id=-100888, live=live)
+        session.settings['group_calls_identify_speakers'] = True
+        session.settings['group_calls_speech_rms'] = 300
+        session._register_participant(10, source=1111, muted=False)
+        session._register_participant(20, source=2222, muted=False)
+        session._uid_to_name[10] = 'Саша'
+        session._uid_to_name[20] = 'Петя'
+
+        voice = sine(48000, 0.01, amp=3500)
+        quiet = sine(48000, 0.01, amp=50)
+
+        async def scenario():
+            # Говорит Саша (ssrc=1111)
+            session.detect_frame_speaker([
+                calls.Frame(1111, voice, calls.Frame.Info()),
+                calls.Frame(2222, quiet, calls.Frame.Info()),
+            ])
+            await session._handle_live_event({'type': 'text', 'role': 'user', 'text': 'привет'})
+            snap1 = session.snapshot()
+
+            # Переключился на Петю (ssrc=2222)
+            session.detect_frame_speaker([
+                calls.Frame(1111, quiet, calls.Frame.Info()),
+                calls.Frame(2222, voice, calls.Frame.Info()),
+            ])
+            await session._handle_live_event({'type': 'text', 'role': 'user', 'text': 'здарова'})
+            snap2 = session.snapshot()
+            return snap1, snap2
+
+        snap1, snap2 = asyncio.run(scenario())
+        self.assertEqual(snap1['active_speaker'], 'Саша')
+        self.assertEqual(snap2['active_speaker'], 'Петя')
+        # Метки спикеров отправляются с end_of_turn=False, чтобы не обрывать реплику.
+        self.assertEqual(live.text_calls, [
+            ('[Сейчас говорит: Саша]', False),
+            ('[Сейчас говорит: Петя]', False),
+        ])
+        self.assertEqual([(r['speaker'], r['text']) for r in session._transcript], [
+            ('Саша', 'привет'),
+            ('Петя', 'здарова'),
+        ])
+
+    def test_mixed_ssrc_zero_falls_back_to_raw_active_date_and_join_leave(self):
+        live = FakeLive()
+        session = make_session(chat_id=-100889, live=live)
+        session.settings['group_calls_identify_speakers'] = True
+        session.settings['group_calls_speech_rms'] = 300
+        session._uid_to_name[42] = 'Катя'
+
+        voice = sine(48000, 0.01, amp=3500)
+
+        async def scenario():
+            raw_p = SimpleNamespace(
+                peer=SimpleNamespace(user_id=42),
+                source=9999,
+                muted=False,
+                left=False,
+                is_self=False,
+                active_date=time.time(),
+            )
+            await session.on_raw_participants([raw_p])
+            # Смешанный поток с ssrc=0: фолбэк определяет Катю по active_date.
+            session.detect_frame_speaker([calls.Frame(0, voice, calls.Frame.Info())])
+
+            part_obj = SimpleNamespace(user_id=42, source=9999, muted=False)
+            await session.on_participant_update(calls.GroupCallParticipant.Action.LEFT, part_obj)
+
+        asyncio.run(scenario())
+        self.assertIn(('[Сейчас говорит: Катя]', False), live.text_calls)
+        self.assertIn(('[Из войс-чата вышел: Катя]', False), live.text_calls)
+
+
+class DuplexAndVideoTests(CallsTestCase):
+    """Gemini Live Duplex 1 (Interactions API) и видеозвонки в Telegram."""
+
+    def test_duplex_live_config_and_prompt(self):
+        captured = {}
+
+        def fake_session(client, model, config, idle_s=120):
+            captured['model'] = model
+            captured['config'] = config
+
+        with patch.object(calls, '_pick_gemini_key', return_value='k'), \
+                patch.object(calls.ai_router, 'client_for', return_value=None), \
+                patch.object(calls.ai_router, 'LiveStreamSession', fake_session):
+            calls._build_live_session(
+                777,
+                {
+                    'calls_live_model': 'gemini-live-duplex-1',
+                    'voice_name': 'Zephyr',
+                    'calls_hang_up_prompt': 'Клади трубку в конце.',
+                    'calls_duplex_thinking_level': 'low',
+                    'calls_duplex_proactive_audio': True,
+                    'calls_duplex_proactive_video': True,
+                    'calls_video_enabled': True,
+                },
+                {'name': 'Боб', 'personality_prompt': 'Ты Боб.'},
+                opening='Скажи привет!',
+            )
+        self.assertEqual(captured['model'], 'gemini-live-duplex-1')
+        cfg = captured['config']
+        self.assertIsInstance(cfg, dict)
+        self.assertFalse(cfg['store'])
+        self.assertIn('Скажи привет!', cfg['system_instruction'])
+        self.assertIn('камеру или демонстрацию экрана', cfg['system_instruction'])
+        gen = cfg['generation_config']
+        self.assertEqual(gen['thinking_level'], 'low')
+        self.assertEqual(gen['speech_config'], [{'voice': 'Zephyr'}])
+        self.assertEqual(gen['proactivity_config'], {'proactive_audio': True, 'proactive_video': True})
+        self.assertEqual(cfg['tools'][0]['name'], calls.HANG_UP_TOOL)
+
+    def test_duplex_outgoing_skips_send_text_and_full_duplex_interrupt(self):
+        live = FakeLive(supports_text_input=False)
+        captured_opening = {}
+
+        def fake_build(chat_id, settings, character_data, recent_history='', peer_name='', opening=''):
+            captured_opening['opening'] = opening
+            return live
+
+        async def scenario():
+            with patch.object(calls, 'is_available', return_value=True), \
+                    patch.object(calls, '_build_live_session', fake_build), \
+                    patch.object(calls.CallSession, '_fetch_recent_history', return_value=''):
+                ok, err = await calls.start_outgoing_async(
+                    777,
+                    {'calls_live_model': 'gemini-live-duplex-1', 'calls_barge_in_ms': 200},
+                    {'name': 'Боб'},
+                    peer_name='Тест',
+                    opening='Напомни про чай',
+                )
+                session = calls._sessions[777]
+                # Duplex 1 не режет свой буфер локально по barge_in_ms (бэкченнелинг),
+                # а мгновенно гасит его по серверному событию interrupted.
+                await session._handle_live_event({'type': 'audio', 'data': sine(24000, 1.5)})
+                loud = sine(48000, 0.01, amp=4000)
+                for _ in range(30):
+                    session.on_user_pcm(loud)
+                before_interrupt = len(samples(session._out_pcm))
+                await session._handle_live_event({'type': 'interrupted'})
+                after_interrupt = len(samples(session._out_pcm))
+                await calls.discard_async(777)
+            return ok, err, before_interrupt, after_interrupt
+
+        ok, err, before_int, after_int = asyncio.run(scenario())
+        self.assertTrue(ok, err)
+        self.assertEqual(captured_opening['opening'], 'Напомни про чай')
+        self.assertEqual(live.texts, [])
+        self.assertGreater(before_int, 48000)
+        self.assertLessEqual(after_int, calls.FADE_SAMPLES)
+
+    def test_i420_to_jpeg_and_rgb_to_i420_roundtrip_with_rotation(self):
+        from PIL import Image
+        img = Image.new('RGB', (160, 80), (200, 60, 40))
+        i420 = calls._rgb_to_i420(img, width=160, height=80)
+        self.assertEqual(len(i420), 160 * 80 * 3 // 2)
+        jpeg = calls._i420_to_jpeg(i420, 160, 80, rotation=90)
+        self.assertIsNotNone(jpeg)
+        self.assertEqual(jpeg[:2], b'\xff\xd8')
+        decoded = Image.open(calls.io.BytesIO(jpeg))
+        self.assertEqual(decoded.size, (80, 160))
+
+    def test_incoming_camera_and_screen_frames_throttled_and_sent(self):
+        from PIL import Image
+        live = FakeLive()
+        session = make_session(chat_id=777, live=live)
+        session.settings.update({'calls_live_model': 'gemini-live-duplex-1', 'calls_video_enabled': True, 'calls_video_fps': 1.0})
+        i420 = calls._rgb_to_i420(Image.new('RGB', (120, 80), (40, 180, 90)), width=120, height=80)
+        frame = calls.Frame(1, i420, calls.Frame.Info(width=120, height=80))
+
+        # Два подряд кадра с камеры — второй отбрасывается троттлингом 1 FPS,
+        # а демонстрация экрана (другой stream_id) проходит независимо.
+        calls._on_stream_frames(calls.StreamFrames(777, calls.Direction.INCOMING, calls.Device.CAMERA, [frame]))
+        calls._on_stream_frames(calls.StreamFrames(777, calls.Direction.INCOMING, calls.Device.CAMERA, [frame]))
+        calls._on_stream_frames(calls.StreamFrames(777, calls.Direction.INCOMING, calls.Device.SCREEN, [frame]))
+
+        self.assertEqual(len(live.videos), 2)
+        self.assertEqual([v[2] for v in live.videos], ['camera', 'screen'])
+        self.assertTrue(all(v[0][:2] == b'\xff\xd8' and v[1] == 'image/jpeg' for v in live.videos))
+        snap = session.snapshot()
+        self.assertTrue(snap['receiving_video'])
+        self.assertEqual(snap['video_stream'], 'screen')
+        self.assertEqual(snap['video_frames_in'], 2)
+        self.assertTrue(snap['is_duplex'])
+
+    def test_outgoing_video_call_enables_camera_and_record_video(self):
+        live = FakeLive()
+
+        async def scenario():
+            with patch.object(calls, 'is_available', return_value=True), \
+                    patch.object(calls, '_build_live_session', return_value=live), \
+                    patch.object(calls.CallSession, '_fetch_recent_history', return_value=''):
+                ok, err = await calls.start_outgoing_async(
+                    777, {'calls_video_enabled': True}, {'name': 'Алиса'}, peer_name='Тест', video=True)
+                await asyncio.sleep(0.25)
+                snap = calls.get_state(777)
+                await calls.discard_async(777)
+            return ok, err, snap
+
+        ok, err, snap = asyncio.run(scenario())
+        self.assertTrue(ok, err)
+        self.assertTrue(snap['outgoing_video'])
+        self.assertEqual(len(calls._pytg_app.play_streams), 1)
+        play_stream = calls._pytg_app.play_streams[0][1]
+        self.assertIsNotNone(play_stream.camera)
+        rec_stream = calls._pytg_app.record_streams[0][1]
+        self.assertIsNotNone(rec_stream.camera)
+        self.assertIsNotNone(rec_stream.screen)
+        self.assertTrue(calls._pytg_app.video_frames)
+        self.assertEqual(len(calls._pytg_app.video_frames[0][1]),
+                         calls.VIDEO_OUT_WIDTH * calls.VIDEO_OUT_HEIGHT * 3 // 2)
+
+    def test_live_models_route_exposes_duplex_flag(self):
+        import main as app_main
+        client = app_main.app.test_client()
+        resp = client.get('/api/calls/models')
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        duplex_rows = [m for m in data['models'] if m['id'] == 'gemini-live-duplex-1']
+        self.assertEqual(len(duplex_rows), 1)
+        self.assertTrue(duplex_rows[0]['duplex'])
+        self.assertEqual(duplex_rows[0]['limits']['rpd'], 5)
+
+    def test_default_settings_contain_duplex_and_video_keys(self):
+        d = settings_manager.DEFAULT_CHAT_SETTINGS
+        self.assertTrue(d['calls_video_enabled'])
+        self.assertFalse(d['calls_outgoing_video'])
+        self.assertEqual(d['calls_video_fps'], 1.0)
+        self.assertEqual(d['calls_duplex_thinking_level'], 'medium')
+        self.assertTrue(d['calls_duplex_proactive_video'])
+        self.assertTrue(d['calls_duplex_proactive_audio'])
+        self.assertTrue(d['group_calls_video_enabled'])
 
 
 if __name__ == '__main__':

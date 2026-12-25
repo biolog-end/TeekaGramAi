@@ -157,7 +157,8 @@ def _log_response(api_error, result, attempts=()):
                         f"finish_reason: {result.finish_reason}\n"
                         f"usage: {usage}\n"
                         f"cached_input_tokens: {usage.get('cached_tokens')}\n"
-                        f"text_len: {len(result.text or '')}\n")
+                        f"text_len: {len(result.text or '')}\n"
+                        f"thoughts_len: {len(result.thoughts or '')}\n")
             for note in result.notes:
                 log_f.write(f"note: {note}\n")
     except Exception as e:
@@ -229,9 +230,9 @@ def generate_chat_reply_original(model_name, system_prompt, chat_history, config
                                     on_event=_progress_bridge(progress, model_name), **params)
     except ai_router.RouterError as exc:
         error = exc.message
-        if (params.get('search') and model_name.removeprefix('models/').startswith('gemini-3')
+        if (params.get('search') and model_name.removeprefix('models/').startswith(('gemini-3', 'gemini-4'))
                 and any(a.kind in ('quota', 'zero_quota') for a in exc.attempts)):
-            error += (' В запросе включён Google Search: для Gemini 3.x он недоступен на бесплатном '
+            error += (' В запросе включён Google Search: для Gemini 3.x и 4 он недоступен на бесплатном '
                       'тарифе API. Если проект бесплатный, выключите «Поиск в Google» в настройках '
                       'чата и повторите запрос.')
         _log_response(error, None, exc.attempts)

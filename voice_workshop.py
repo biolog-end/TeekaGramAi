@@ -13,8 +13,8 @@ import voice_messages
 
 SAMPLES_DIR = instance_paths.private_path(os.path.join('voice_samples', 'tts'))
 SAMPLE_PHRASE = 'Привет! Вот так я буду звучать в голосовых сообщениях.'
-# Только модели 3.8: старые подменили бы свой голос базовым, и проба врала бы.
-SAMPLE_CHAIN = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
+# Только две лучшие модели: старые подменили бы свой голос базовым, и проба врала бы.
+SAMPLE_CHAIN = ai_router.DEFAULT_TTS_CHAIN[:2]
 LIBRARY_LIMIT = 60
 CONSENT_PHRASE = ai_router.voices.CONSENT_PHRASES['ru-RU']
 _SAFE_ID = re.compile(r'^[A-Za-z0-9_.-]{1,120}$')

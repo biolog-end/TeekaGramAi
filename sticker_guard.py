@@ -16,6 +16,7 @@ from auto_activity import emit
 import gemini_utils
 import sticker_store
 import telegram_utils
+import thought_guard
 
 
 def looks_like_refusal(text, error=None):
@@ -45,24 +46,55 @@ def strip_sticker_images(history, sticker_ids):
 
 def generate_with_sticker_guard(model_name, system_prompt, chat_history, config=None, chat_id=None, progress=None,
                                 **rotation_options):
-    """generate_chat_reply_original + карантин стикеров при safety-отказе и один повтор без картинок."""
+    """generate_chat_reply_original + карантин стикеров при safety-отказе и защита от утечки рассуждений."""
     if rotation_options and progress:
         rotation_options['progress'] = progress
-    text, error = gemini_utils.generate_chat_reply_original(model_name, system_prompt, chat_history, config, **rotation_options)
-    ids = image_sticker_ids(chat_history)
-    if not ids or not looks_like_refusal(text, error):
+    active_history = chat_history
+    text, error = gemini_utils.generate_chat_reply_original(
+        model_name, system_prompt, active_history, config, **rotation_options)
+    ids = image_sticker_ids(active_history)
+    if ids and looks_like_refusal(text, error):
+        reason = str(error or '').strip().replace('\n', ' ')[:200]
+        changed = sticker_store.quarantine(ids)
+        telegram_utils.load_sticker_db()
+        logging.warning(f"Safety-отказ провайдера при стикерах-картинках: {reason!r}. "
+                        f"В карантин: {sorted(ids)} (новых {changed}). Повтор без картинок.")
+        events.publish('stickers', {'quarantined': sorted(ids), 'reason': reason}, chat_id=chat_id)
+        emit(progress, 'request', 'Модель отказалась обработать изображения стикеров. Повторяю запрос без них.',
+             model=model_name)
+
+        if rotation_options.get('stop_event') is not None and rotation_options['stop_event'].is_set():
+            return None, 'Генерация остановлена.'
+
+        active_history = strip_sticker_images(active_history, ids)
+        text, error = gemini_utils.generate_chat_reply_original(
+            model_name, system_prompt, active_history, config, **rotation_options)
+
+    if error or not text:
         return text, error
 
-    reason = str(error or '').strip().replace('\n', ' ')[:200]
-    changed = sticker_store.quarantine(ids)
-    telegram_utils.load_sticker_db()
-    logging.warning(f"Safety-отказ провайдера при стикерах-картинках: {reason!r}. "
-                    f"В карантин: {sorted(ids)} (новых {changed}). Повтор без картинок.")
-    events.publish('stickers', {'quarantined': sorted(ids), 'reason': reason}, chat_id=chat_id)
-    emit(progress, 'request', 'Модель отказалась обработать изображения стикеров. Повторяю запрос без них.', model=model_name)
+    leak_reason = thought_guard.detect_thought_leak(text, system_prompt)
+    if not leak_reason:
+        return text, error
+
+    snippet = text.strip().replace('\n', ' ')[:180]
+    logging.warning(f"Утечка рассуждений модели '{model_name}' ({leak_reason}). "
+                    f"Повторяю запрос. Фрагмент: {snippet!r}")
+    emit(progress, 'fallback',
+         f'Модель {model_name} выдала внутренние рассуждения ({leak_reason}). Повторяю запрос.',
+         model=model_name)
 
     if rotation_options.get('stop_event') is not None and rotation_options['stop_event'].is_set():
         return None, 'Генерация остановлена.'
 
-    return gemini_utils.generate_chat_reply_original(
-        model_name, system_prompt, strip_sticker_images(chat_history, ids), config, **rotation_options)
+    retry_text, retry_error = gemini_utils.generate_chat_reply_original(
+        model_name, system_prompt, active_history, config, **rotation_options)
+    if retry_error or not retry_text:
+        return retry_text, retry_error
+
+    retry_reason = thought_guard.detect_thought_leak(retry_text, system_prompt)
+    if retry_reason:
+        logging.error(f"Повторный ответ модели '{model_name}' снова содержит утечку рассуждений "
+                      f"({retry_reason}). Ответ заблокирован.")
+        return None, f'Ответ модели {model_name} заблокирован: утечка рассуждений ({retry_reason}).'
+    return retry_text, None

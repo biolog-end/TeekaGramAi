@@ -246,13 +246,16 @@ _PRIVATE_DDL = [
 
 
 def ensure_schema() -> None:
-    """Создаёт таблицы в обеих БД. Идемпотентно."""
+    """Создаёт таблицы в обеих БД и доставляет недостающие колонки. Идемпотентно."""
     with transaction(shared()) as conn:
         for ddl in _SHARED_DDL:
             conn.execute(ddl)
     with transaction(private()) as conn:
         for ddl in _PRIVATE_DDL:
             conn.execute(ddl)
+        cols = {row['name'] for row in conn.execute('PRAGMA table_info(image_message_map)').fetchall()}
+        if 'at' not in cols:
+            conn.execute('ALTER TABLE image_message_map ADD COLUMN at REAL NOT NULL DEFAULT 0')
 
 
 # ---------------------------------------------------------------------------

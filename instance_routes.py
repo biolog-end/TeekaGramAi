@@ -7,13 +7,16 @@ import instance_auth
 import instance_manager as manager
 import instance_paths as paths
 
+# Браузер не пошлёт свой заголовок на чужой сайт без CORS-разрешения, а сервер его не даёт.
+SHUTDOWN_CLIENT = 'AllControlBot'
+
 
 def _fail(message, status=400):
     return jsonify(status='error', message=str(message)), status
 
 
 def access_check():
-    protected = request.path.startswith('/api/instances') or request.path.startswith('/api/login') or request.path in {'/api/instance/control', '/api/keys/copy'}
+    protected = request.path.startswith('/api/instances') or request.path.startswith('/api/login') or request.path in {'/api/instance/control', '/api/instance/shutdown', '/api/keys/copy'}
     if protected and request.method == 'POST' and request.headers.get('Origin'):
         origin = urlsplit(request.headers['Origin'])
         if origin.netloc != request.host or origin.scheme != 'http':
@@ -56,6 +59,12 @@ def control():
     body = request.get_json(silent=True) or {}
     try: return jsonify(manager.control(request.headers.get('X-Teeka-Control'), body.get('action', 'status')))
     except PermissionError as error: return _fail(error, 403)
+
+
+def shutdown():
+    if paths.IS_MANAGED: return _fail('Инстанс останавливается из основного окна.', 403)
+    if request.headers.get('X-Requested-With') != SHUTDOWN_CLIENT: return _fail('Нет доступа.', 403)
+    return jsonify(status='success', pid=manager.stop_own())
 
 
 def login():

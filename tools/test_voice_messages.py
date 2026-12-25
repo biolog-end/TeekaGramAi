@@ -78,7 +78,7 @@ class ParseTests(unittest.TestCase):
             sent.append(('text', text))
             return True, None
 
-        with patch.object(bot_logic, 'replace_standalone_sticker_names', side_effect=lambda text: text), \
+        with patch.object(bot_logic, 'replace_standalone_sticker_names', side_effect=lambda text, **kwargs: text), \
              patch.object(bot_logic, 'send_voice_message', side_effect=voice_send), \
              patch.object(bot_logic, 'send_telegram_message', side_effect=text_send), \
              patch.object(bot_logic, 'run_in_telegram_loop', side_effect=_bridge), \

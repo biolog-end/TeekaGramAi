@@ -15,7 +15,7 @@
 """
 
 import asyncio
-from collections import deque
+from collections import defaultdict, deque
 import hashlib
 import logging
 import queue
@@ -27,12 +27,14 @@ import app_state
 import auto_activity
 import bot_commands
 import character_utils
+import decision_gate
 import events
 import key_pool
 import model_fallbacks
 import settings_manager
 from gemini_utils import BASE_GEMENI_MODEL, build_generation_config, generate_chat_reply_original
 from instance_paths import private_path
+from reply_protocol import ANSWER_RE, extract_reply, split_outside_reply
 import db
 from sticker_guard import generate_with_sticker_guard
 from auto_chat_cycle import (AutoChatDecision, AutoChatState, AutoTarget, SEND_ATTEMPTED,
@@ -42,6 +44,8 @@ from auto_chat_cycle import (AutoChatDecision, AutoChatState, AutoTarget, SEND_A
 
 MEMORY_STATE_FILE = private_path('cluster_memory.json')
 COMMAND_RE = re.compile(r'(?<![\w])(?P<name>exit|ignore)\s*\(\s*(?P<arg>[^)]*)\)', re.I)
+_HISTORY_ID_RE = re.compile(r'\(ID:\s*(\d+)\s*\)')
+_REACT_RE = re.compile(r'react\s*\(\s*\d+\s*\)\s*(?:\[[^\]\n]+?\]|[^\s\w\d,.<>{|}]+)', re.I)
 AFTER_BRANCH_ATTEMPTS = 3
 
 _registry_lock = threading.Lock()
@@ -100,13 +104,66 @@ def extract_commands(text, allowed=None):
     return cleaned.strip(), action
 
 
-def parse_root_reply(text):
-    """Ответ в основном чате: write_person() → ('write', [цели])."""
-    cleaned, writes = bot_commands.extract_writes(text)
-    return cleaned.strip(), (('write', writes) if writes else None)
+def _history_ids(history):
+    """id сообщений, которые модель видела в истории чата."""
+    ids = set()
+    for entry in history or []:
+        if entry.get('message_id'):
+            ids.add(entry['message_id'])
+        for part in entry.get('parts', []):
+            ids.update(int(value) for value in _HISTORY_ID_RE.findall(part.get('text') or ''))
+    return ids
 
 
-def parse_branch_reply(text):
+def _split_after_write(tail, known_ids):
+    """Текст после write_person(): (ответы в основной чат, первое сообщение лички).
+
+    Есть answer() - адресат остального неясен: в основной чат уходят только ответы
+    на сообщения из его истории, всё прочее (и answer() с чужим id) выкидывается.
+    Без answer() текст - первое сообщение лички; реакции и ban_him() из него
+    убираются, потому что их id и смысл относятся к основному чату.
+    """
+    parts = [part.strip() for part in split_outside_reply(tail, '{split}') if part.strip()]
+    if any(ANSWER_RE.search(part) for part in parts):
+        replies = [part for part in parts
+                   if (extract_reply(part)[1] or {}).get('id') in known_ids]
+        if len(replies) < len(parts):
+            logging.info('write_person(): после команды выкинуто частей: %d из %d.',
+                         len(parts) - len(replies), len(parts))
+        return replies, ''
+    opening = [_REACT_RE.sub('', bot_commands.BAN_RE.sub('', part)).strip() for part in parts]
+    return [], '{split}'.join(part for part in opening if part)
+
+
+def parse_root_reply(text, history=None):
+    """Ответ в основном чате: write_person() → ('write', [цели], [первые сообщения лички]).
+
+    Текст после команды в основной чат не идёт (см. `_split_after_write`).
+    """
+    pieces = bot_commands.WRITE_RE.split(text or '')
+    head, tails = pieces[0], []
+    for raw_target, tail in zip(pieces[1::2], pieces[2::2]):
+        target = raw_target.strip().strip('"\'`«»')
+        if target:
+            tails.append([target, tail])
+        elif tails:
+            tails[-1][1] += tail
+        else:
+            head += tail
+    if not tails:
+        return head.strip(), None
+
+    known_ids = _history_ids(history)
+    root_parts, openings = [head.strip()], []
+    for _target, tail in tails:
+        replies, opening = _split_after_write(tail, known_ids)
+        root_parts += replies
+        openings.append(opening)
+    cleaned = '{split}'.join(part for part in root_parts if part)
+    return cleaned, ('write', [target for target, _tail in tails], openings)
+
+
+def parse_branch_reply(text, history=None):
     """Ответ в личке: exit()/ignore() или write_person() (только как возврат назад)."""
     cleaned, action = extract_commands(text)
     cleaned, writes = bot_commands.extract_writes(cleaned)
@@ -353,6 +410,13 @@ class SessionQueue:
         return old
 
 
+DM_MEMORY_ATTEMPTS = 3
+DM_MEMORY_RETRY_S = 300
+_dm_memory_locks = defaultdict(threading.Lock)
+# Последняя начатая запись каждой лички: более старая, ждущая повтора, уступает ей.
+_dm_memory_latest = {}
+
+
 def _memory_state_key(character_id, group_id, dm_id):
     return f'{character_id}:{group_id}:{dm_id}'
 
@@ -366,9 +430,14 @@ def _save_dm_memory(character_id, group_id, dm_id, dm_name, history, model_name,
     signature = hashlib.sha256(_history_text(history).encode('utf-8')).hexdigest()
     if previous.get('last_history') == signature:
         return True
+    if not decision_gate.worth_remembering(character_utils.get_character(character_id), dm_name, False,
+                                           history, progress):
+        with db.transaction(db.private()) as conn:
+            db.kv_set(conn, 'cluster_memory', key, {**previous, 'last_history': signature})
+        return True
     replace = previous.get('entry') if previous.get('anchor_id') in ids else None
     saved = []
-    auto_activity.record(group_id, 'memory', f'Сохраняю личный разговор с {dm_name}.')
+    progress('memory', f'Сохраняю личный разговор с {dm_name}.')
     _, error = character_utils.update_character_memory(
         character_id, dm_name, False, history, model_name,
         bool(settings.get('allow_paid_overage')), replace_entry=replace, saved_entry=saved)
@@ -380,6 +449,32 @@ def _save_dm_memory(character_id, group_id, dm_id, dm_name, history, model_name,
                   {'entry': saved[0], 'anchor_id': ids[-1], 'last_history': signature})
     progress('memory_done', f'Память личного чата с {dm_name} обновлена.')
     return True
+
+
+def _save_dm_memory_in_background(character_id, group_id, dm_id, dm_name, history, model_name, settings,
+                                  progress):
+    """Запись лички, которую не ждёт возврат в основной чат. Ошибка - ещё попытки позже."""
+    key = _memory_state_key(character_id, group_id, dm_id)
+    token = _dm_memory_latest[key] = object()
+    progress = auto_activity.in_background(progress)
+
+    def run():
+        for attempt in range(DM_MEMORY_ATTEMPTS):
+            if attempt:
+                time.sleep(DM_MEMORY_RETRY_S)
+            with _dm_memory_locks[key]:
+                # Личку записывают заново: в той истории есть и эти сообщения.
+                if _dm_memory_latest.get(key) is not token:
+                    return
+                try:
+                    if _save_dm_memory(character_id, group_id, dm_id, dm_name, history, model_name,
+                                       settings, progress):
+                        return
+                except Exception:
+                    logging.exception('Ошибка фоновой записи лички %s', dm_id)
+        progress('error', f'Личный разговор с {dm_name} так и не записан в память.', level='error')
+
+    threading.Thread(target=run, daemon=True, name=f'dm-memory-{dm_id}').start()
 
 
 def _ensure_dm_context(character_id, root_id, dm_id, root_name, dm_name, root_history, dm_history,
@@ -588,6 +683,8 @@ class BranchController:
                                                    active_dm=active_dm)
         forced_trigger = ('start_dm' if chat_id != root_id
                           and chat_id in self.start_requests else None)
+        if forced_trigger and self.start_requests[chat_id].get('opening'):
+            turn_kwargs = dict(turn_kwargs, prepared_reply=self.start_requests[chat_id]['opening'])
         # Пока есть ветки, очередь событий опрашивается каждые полсекунды, поэтому
         # проверка чата не спит до срока интервала, а сразу возвращает управление.
         return AutoTarget(chat_id, state, target_settings, self.character_id, self.character,
@@ -722,7 +819,7 @@ class BranchController:
                 target.state.last_processed_marker = target.state.latest_marker
                 self.after_branch = None
                 if outcome == 'sent' and action and action[0] == 'write':
-                    self._open_branch(action[1], skip=left_id)
+                    self._open_branch(action[1], skip=left_id, openings=action[2])
                 self._activate_next()
             return True
 
@@ -741,6 +838,18 @@ class BranchController:
                 # ещё и обычный интервал проверки перед инициативной личкой.
                 target.state.force_check()
 
+        if action and action[0] in ('away', 'quit'):
+            # Decision увёл персонажа (молча или после прощания): из основного чата
+            # насовсем - конец режима, из лички - выход из ветки, как ignore(N) / ignore(-1).
+            if chat_id == root_id:
+                if action[0] == 'quit':
+                    self.stopped_message = 'Авто-режим выключен: персонаж ушёл из разговора.'
+                    return False
+            else:
+                self.sessions.exit_action[chat_id] = (
+                    'ignore', action[1] if action[0] == 'away' else -1)
+            action = None
+
         if chat_id != root_id and outcome in SEND_ATTEMPTED:
             # Время последней попытки: от него считается выход из лички по простою.
             self.sessions.last_sent[chat_id] = time.monotonic()
@@ -750,7 +859,7 @@ class BranchController:
                 else:
                     self.sessions.exit_action[chat_id] = action
         elif chat_id == root_id and outcome == 'sent' and action and action[0] == 'write':
-            self._open_branch(action[1])
+            self._open_branch(action[1], openings=action[2])
 
         if chat_id == root_id and self.root_requested:
             if outcome == 'obsolete' or (outcome in SEND_ATTEMPTED
@@ -766,15 +875,20 @@ class BranchController:
 
     # --- ветки ----------------------------------------------------------
 
-    def _open_branch(self, targets, skip=None):
-        """write_person() из основного чата: ставит лички первыми в очередь."""
+    def _open_branch(self, targets, skip=None, openings=None):
+        """write_person() из основного чата: ставит лички первыми в очередь.
+
+        openings - текст после каждой команды; он станет первым сообщением лички,
+        только если в ней ещё нет ни одного сообщения.
+        """
         import auto_control
 
         error = self._load_identity()
         if error:
             self.progress('error', f'write_person(): {error}', level='error')
             return
-        for target in reversed(list(targets)):
+        openings = list(openings or [''] * len(targets))
+        for target, opening in reversed(list(zip(targets, openings))):
             resolved, error = self.bridge(bot_commands.resolve_write_target(target, self.chat_id))
             if error or not resolved:
                 self.progress('error', f'write_person({target}): {error or "не найден"}',
@@ -804,9 +918,20 @@ class BranchController:
             self.known.add(dm_id)
             if not self.sessions.add_priority(dm_id, time.monotonic()):
                 continue
-            self.start_requests[dm_id] = resolved
+            self.start_requests[dm_id] = dict(resolved, opening=self._opening_for(dm_id, name, opening))
             self._state_for(dm_id).force_check()
             self.progress('cluster_queue', f'write_person(): начинаю личный разговор с {name}.')
+
+    def _opening_for(self, dm_id, name, opening):
+        # Модель не видела их личной переписки, и её текст может туда не подойти.
+        if not opening:
+            return ''
+        empty, error = self.bridge(bot_commands.dm_is_empty(dm_id))
+        if error or not empty:
+            self.progress('idle', f'write_person(): с {name} уже есть переписка, текст после '
+                          'команды не отправляю - первое сообщение напишу заново.')
+            return ''
+        return opening
 
     def _write_from_branch(self, dm_id, targets):
         """write_person() из лички: к основному чату - это выход, остальное игнорируется."""
@@ -856,7 +981,7 @@ class BranchController:
         dm_name = (info or {}).get('name', str(dm_id))
         left = _leave_dm(dm_id, self.sessions, self.character_id, self.chat_id, self.settings,
                          self.progress, self.get_history, self.get_info, self.bridge,
-                         ignore_minutes=ignore_minutes, dm_name=dm_name)
+                         ignore_minutes=ignore_minutes, dm_name=dm_name, closing=closing)
         if left and not closing:
             self.root_requested = False
             self.root_unread = 0
@@ -992,7 +1117,8 @@ async def resolve_group_member(group_id, query, own_id=None):
 
 def _leave_dm(dm_id, sessions, character_id, root_id, settings, progress,
               get_formatted_history, get_chat_info, run_in_telegram_loop, ignore_minutes=None,
-              dm_name=None):
+              dm_name=None, closing=False):
+    """Выход из лички; память пишется в фоне, а при остановке режима (closing) - сразу."""
     back = 'в группу' if root_id < 0 else 'назад'
     if settings.get('cluster_no_commitment'):
         sessions.leave(ignore_minutes)
@@ -1003,14 +1129,19 @@ def _leave_dm(dm_id, sessions, character_id, root_id, settings, progress,
         dm_name = (info or {}).get('name', str(dm_id))
     history, error = run_in_telegram_loop(get_formatted_history(
         dm_id, limit=settings.get('num_messages_to_fetch', 65), settings=settings, acknowledge=False))
-    if not error and history:
-        saved = _save_dm_memory(character_id, root_id, dm_id, dm_name, history,
-                                settings.get('model_name') or BASE_GEMENI_MODEL, settings, progress)
-    else:
+    if error or not history:
         progress('error', f'Не удалось сохранить личку {dm_name}: {error or "история пуста"}', level='error')
-        saved = False
-    if not saved:
         return False
+    job = (character_id, root_id, dm_id, dm_name, history,
+           settings.get('model_name') or BASE_GEMENI_MODEL, settings, progress)
+    if closing:
+        key = _memory_state_key(character_id, root_id, dm_id)
+        _dm_memory_latest[key] = object()
+        with _dm_memory_locks[key]:
+            if not _save_dm_memory(*job):
+                return False
+    else:
+        _save_dm_memory_in_background(*job)
     sessions.leave(ignore_minutes)
     progress('cluster_queue', f'Вернулся {back} после разговора с {dm_name}.')
     return True

@@ -37,9 +37,7 @@ def memory_model_for(model_name):
     return ai_router.light_model(provider_for_model(model_name))
 
 
-# Модели памяти по умолчанию: самая умная бесплатная GPT (пул 250 тыс. токенов в день),
-# самая умная из пула 2,5 млн, затем Gemini Flash-Lite - их квота не нужна чату.
-DEFAULT_MEMORY_CHAIN = ['gpt-5.4', 'gpt-5.4-mini', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
+DEFAULT_MEMORY_CHAIN = ai_router.DEFAULT_LIGHT_CHAIN
 
 
 def memory_chain():

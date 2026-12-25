@@ -11,6 +11,7 @@
             <div class="tabs" role="tablist">
                 <button type="button" class="tab active" data-tab="tab-gen">Генерация</button>
                 <button type="button" class="tab" data-tab="tab-auto">Авто-режим</button>
+                <button type="button" class="tab" data-tab="tab-decision">Решения</button>
                 <button type="button" class="tab" data-tab="tab-human">Поведение</button>
                 <button type="button" class="tab" data-tab="tab-media">Медиа</button>
                 <button type="button" class="tab" data-tab="tab-voice">Голос</button>
@@ -490,6 +491,246 @@
                     </div>
                 </div>
 
+                <!-- ---------- Решения: Gemini Decision ---------- -->
+                <div class="tab-panel" id="tab-decision">
+                    {% set ds = chat_settings %}
+                    <input type="hidden" name="decision_form_present" value="1">
+                    <div class="field-hint" style="margin:0 0 12px;">
+                        Decision-модель за доли секунды отвечает на закрытые вопросы о переписке
+                        вероятностями и не пишет текст. Так авто-режим решает, как поступил бы живой
+                        человек: ответить, промолчать или уйти. В промптах работают
+                        <code>{name}</code> - имя персонажа и <code>{chat_name}</code> - чат или собеседник.
+                        Если Decision недоступна, бот ведёт себя как без неё.
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="field">
+                            <label for="decision_model">Модель</label>
+                            <select name="decision_model" id="decision_model">
+                                <option value="" {{ 'selected' if not ds.get('decision_model') }}>По умолчанию ({{ decision_default_model }})</option>
+                                {% for model in decision_models %}
+                                    <option value="{{ model.id }}" title="{{ model.note }}" {{ 'selected' if ds.get('decision_model') == model.id }}>{{ model.label }}</option>
+                                {% endfor %}
+                            </select>
+                            <div class="field-hint">Кончился её лимит - отвечает другая из списка.</div>
+                        </div>
+                        <div class="field">
+                            <label for="decision_mode">Как выбирать вариант</label>
+                            <select name="decision_mode" id="decision_mode">
+                                <option value="top" {{ 'selected' if ds.get('decision_mode') != 'chance' }}>Самый вероятный</option>
+                                <option value="chance" {{ 'selected' if ds.get('decision_mode') == 'chance' }}>По шансу</option>
+                            </select>
+                            <div class="field-hint">«По шансу»: вариант с вероятностью 0.3 выпадает примерно в 30% случаев.
+                                Проверка устаревших ответов и утечек всегда берёт самый вероятный.</div>
+                        </div>
+                        <div class="field">
+                            <label for="decision_context_messages">Сообщений переписки для решения</label>
+                            <input type="number" name="decision_context_messages" id="decision_context_messages"
+                                   min="-1" max="200" value="{{ ds.get('decision_context_messages', -1) }}">
+                            <div class="field-hint">-1 - столько же, сколько получает основная модель.</div>
+                        </div>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_include_personality" {{ 'checked' if ds.get('decision_include_personality') }}>
+                        <span class="track"></span><span>Давать модели описание персонажа</span>
+                    </label>
+
+                    <div class="section-title">Перед ответом</div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_gate_group" {{ 'checked' if ds.get('decision_gate_group') }}>
+                        <span class="track"></span><span>Решать в группах</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_gate_dm" {{ 'checked' if ds.get('decision_gate_dm') }}>
+                        <span class="track"></span><span>Решать в личке (и в личках, открытых из группы)</span>
+                    </label>
+                    <div class="field">
+                        <label for="decision_group_prompt">Вопрос в группе</label>
+                        <textarea name="decision_group_prompt" id="decision_group_prompt" rows="3">{{ ds.get('decision_group_prompt', '') }}</textarea>
+                    </div>
+                    <div class="field">
+                        <label for="decision_dm_prompt">Вопрос в личке</label>
+                        <textarea name="decision_dm_prompt" id="decision_dm_prompt" rows="3">{{ ds.get('decision_dm_prompt', '') }}</textarea>
+                    </div>
+                    <div class="field">
+                        <label>Варианты и как они описаны модели</label>
+                        <div class="decision-option">
+                            <span class="decision-option-name">Ответить (всегда)</span>
+                            <input type="text" name="decision_label_reply" value="{{ ds.get('decision_label_reply', '') }}">
+                        </div>
+                        {% for key, title in [('react', 'Только реакция'), ('ignore', 'Промолчать'),
+                                              ('leave', 'Уйти и вернуться'), ('quit', 'Уйти насовсем')] %}
+                        <div class="decision-option">
+                            <label class="switch">
+                                <input type="checkbox" name="decision_allow_{{ key }}" {{ 'checked' if ds.get('decision_allow_' ~ key) }}>
+                                <span class="track"></span><span>{{ title }}</span>
+                            </label>
+                            <input type="text" name="decision_label_{{ key }}" value="{{ ds.get('decision_label_' ~ key, '') }}">
+                        </div>
+                        {% endfor %}
+                        <div class="field-hint">«Уйти насовсем» выключает авто-режим чата, а в личке, открытой
+                            из группы, закрывает её до перезапуска режима. «Промолчать» - сообщения прочитаны, ответа нет.</div>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_leave_top_only" {{ 'checked' if ds.get('decision_leave_top_only') }}>
+                        <span class="track"></span><span>Уходить только когда уход самый вероятный</span>
+                    </label>
+                    <div class="field-hint" style="margin:-4px 0 10px 42px;">Для «Уйти и вернуться» и «Уйти насовсем»
+                        и в режиме «По шансу»: если у ухода не самый высокий процент, выбирается другой вариант.</div>
+                    <div class="grid-2">
+                        <div class="field">
+                            <label for="decision_ignore_pause_s_min">После «промолчать» не читать чат, от (сек)</label>
+                            <input type="number" step="1" min="0" name="decision_ignore_pause_s_min"
+                                   id="decision_ignore_pause_s_min" value="{{ ds.get('decision_ignore_pause_s_min', 0) }}">
+                        </div>
+                        <div class="field">
+                            <label for="decision_ignore_pause_s_max">до (сек)</label>
+                            <input type="number" step="1" min="0" name="decision_ignore_pause_s_max"
+                                   id="decision_ignore_pause_s_max" value="{{ ds.get('decision_ignore_pause_s_max', 0) }}">
+                        </div>
+                    </div>
+                    <div class="field-hint" style="margin:-4px 0 10px;">Случайное время из диапазона: новые сообщения
+                        за это время копятся и потом решаются одним ходом. 0 и 0 - читает дальше сразу.</div>
+                    <div class="field">
+                        <label for="decision_react_by">Кто ставит реакцию</label>
+                        <select name="decision_react_by" id="decision_react_by">
+                            <option value="decision" {{ 'selected' if ds.get('decision_react_by') != 'model' }}>Decision - на последнее сообщение</option>
+                            <option value="model" {{ 'selected' if ds.get('decision_react_by') == 'model' }}>Основная модель - на любые сообщения</option>
+                        </select>
+                        <div class="field-hint">Основная модель получает обычный промпт персонажа и приписку ниже. Из её ответа
+                            уходят только команды <code>react(id)[эмодзи]</code>, любой другой текст выбрасывается.</div>
+                    </div>
+                    <div class="field">
+                        <label for="decision_react_prompt">Вопрос о реакции (Decision)</label>
+                        <textarea name="decision_react_prompt" id="decision_react_prompt" rows="2">{{ ds.get('decision_react_prompt', '') }}</textarea>
+                    </div>
+                    <div class="field">
+                        <label for="decision_react_model_prompt">Приписка основной модели</label>
+                        <textarea name="decision_react_model_prompt" id="decision_react_model_prompt" rows="3">{{ ds.get('decision_react_model_prompt', '') }}</textarea>
+                    </div>
+
+                    <div class="section-title">Уход</div>
+                    <div class="field">
+                        <label for="decision_leave_prompt">Вопрос «на сколько уйти»</label>
+                        <textarea name="decision_leave_prompt" id="decision_leave_prompt" rows="2">{{ ds.get('decision_leave_prompt', '') }}</textarea>
+                        <div class="field-hint">Задаётся вторым запросом, только когда выпал уход.</div>
+                    </div>
+                    <div class="field">
+                        <label for="decision_leave_minutes">Варианты, минуты через запятую</label>
+                        <input type="text" name="decision_leave_minutes" id="decision_leave_minutes"
+                               value="{{ ds.get('decision_leave_minutes', '') }}">
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_leave_offline" {{ 'checked' if ds.get('decision_leave_offline') }}>
+                        <span class="track"></span><span>Выходить из сети в Telegram</span>
+                    </label>
+                    <div class="field-hint" style="margin:-4px 0 10px 42px;">«В сети» общий на весь аккаунт: если
+                        авто-режим идёт и в других чатах, персонаж только перестаёт читать этот чат.</div>
+                    <div class="field">
+                        <label for="decision_leave_farewell_prompt">Прощание перед уходом</label>
+                        <textarea name="decision_leave_farewell_prompt" id="decision_leave_farewell_prompt" rows="3">{{ ds.get('decision_leave_farewell_prompt', '') }}</textarea>
+                        <div class="field-hint">Задание основной модели: сообщение с причиной уходит в чат,
+                            потом персонаж уходит. {duration} - когда вернётся. Пусто - уходит молча.</div>
+                    </div>
+                    <div class="field">
+                        <label for="decision_quit_farewell_prompt">Прощание перед уходом насовсем</label>
+                        <textarea name="decision_quit_farewell_prompt" id="decision_quit_farewell_prompt" rows="3">{{ ds.get('decision_quit_farewell_prompt', '') }}</textarea>
+                        <div class="field-hint">Пусто - уходит молча.</div>
+                    </div>
+
+                    <div class="section-title">Темп</div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_pace_enabled" {{ 'checked' if ds.get('decision_pace_enabled') }}>
+                        <span class="track"></span><span>Менять темп печати и пауз по ситуации</span>
+                    </label>
+                    <div class="field">
+                        <label for="decision_pace_prompt">Вопрос о темпе</label>
+                        <textarea name="decision_pace_prompt" id="decision_pace_prompt" rows="2">{{ ds.get('decision_pace_prompt', '') }}</textarea>
+                        <div class="field-hint">Спрашивается в том же запросе, что и решение перед ответом.</div>
+                    </div>
+                    <div class="grid-2">
+                        <div class="field">
+                            <label for="decision_pace_slowest">Замедление, «очень неторопливо» (×)</label>
+                            <input type="number" step="0.05" min="1" max="5" name="decision_pace_slowest"
+                                   id="decision_pace_slowest" value="{{ ds.get('decision_pace_slowest', 1.8) }}">
+                        </div>
+                        <div class="field">
+                            <label for="decision_pace_fastest">Ускорение, «очень быстро» (×)</label>
+                            <input type="number" step="0.05" min="0.1" max="1" name="decision_pace_fastest"
+                                   id="decision_pace_fastest" value="{{ ds.get('decision_pace_fastest', 0.55) }}">
+                        </div>
+                    </div>
+                    <div class="field-hint" style="margin:-4px 0 10px;">Во сколько раз меняются задержки печати и паузы
+                        между частями на краях шкалы; «обычно» - ×1, промежуточные деления - между ними.
+                        1 и 1 - темп не меняется.</div>
+
+                    <div class="section-title">Стикеры</div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_sticker_pick" {{ 'checked' if ds.get('decision_sticker_pick') }}>
+                        <span class="track"></span><span>Стикер выбирает Decision</span>
+                    </label>
+                    <div class="field-hint" style="margin:-4px 0 10px 42px;">Основная модель видит только наборы, а не
+                        каждый стикер, и просит <code>sticker()</code> или <code>sticker(набор)</code>. Какой отправить,
+                        решает Decision по описаниям стикеров, включённых у персонажа. Их может быть несколько сотен.</div>
+                    <div class="field">
+                        <label for="decision_sticker_packs_prompt">Промпт основной модели о стикерах</label>
+                        <textarea name="decision_sticker_packs_prompt" id="decision_sticker_packs_prompt" rows="4">{{ ds.get('decision_sticker_packs_prompt', '') }}</textarea>
+                        <div class="field-hint"><code>{packs}</code> - наборы персонажа с описаниями. Пусто - модель не
+                            знает про стикеры.</div>
+                    </div>
+                    <div class="field">
+                        <label for="decision_sticker_fit_prompt">Вопрос «уместен ли стикер»</label>
+                        <textarea name="decision_sticker_fit_prompt" id="decision_sticker_fit_prompt" rows="2">{{ ds.get('decision_sticker_fit_prompt', '') }}</textarea>
+                        <div class="field-hint">Ответ «нет» - стикер не уходит, текст уходит как обычно. Пусто - не
+                            проверять. При ручной отправке не спрашивается.</div>
+                    </div>
+                    <div class="field">
+                        <label for="decision_sticker_prompt">Вопрос «какой стикер»</label>
+                        <textarea name="decision_sticker_prompt" id="decision_sticker_prompt" rows="2">{{ ds.get('decision_sticker_prompt', '') }}</textarea>
+                        <div class="field-hint">Выбирает так же, как решения перед ответом: самый вероятный или по шансу
+                            (среди близких к лучшему).</div>
+                    </div>
+
+                    <div class="section-title">Перед отправкой</div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_stale_check" {{ 'checked' if ds.get('decision_stale_check') }}>
+                        <span class="track"></span><span>Не отправлять ответ, если он устарел, пока писался</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_split_check" {{ 'checked' if ds.get('decision_split_check') }}>
+                        <span class="track"></span><span>Проверять оставшиеся части ответа, если пришло новое сообщение</span>
+                    </label>
+                    <div class="field">
+                        <label for="decision_stale_prompt">Вопрос об уместности ответа</label>
+                        <textarea name="decision_stale_prompt" id="decision_stale_prompt" rows="2">{{ ds.get('decision_stale_prompt', '') }}</textarea>
+                        <div class="field-hint">Спрашивается, только если во время генерации или отправки пришли
+                            новые сообщения. Устаревший ответ не уходит, бот пишет заново с учётом новых.</div>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_leak_check" {{ 'checked' if ds.get('decision_leak_check') }}>
+                        <span class="track"></span><span>Проверять ответ на утечки</span>
+                    </label>
+                    <div class="field">
+                        <label for="decision_leak_prompt">Вопрос об утечке</label>
+                        <textarea name="decision_leak_prompt" id="decision_leak_prompt" rows="2">{{ ds.get('decision_leak_prompt', '') }}</textarea>
+                        <div class="field-hint">Каждая часть проверяется в том виде, в каком уйдёт в Telegram.
+                            <code>{part}</code> - номер части. Рассуждения, куски промпта и служебные метки не
+                            отправляются и пишутся в <code>logs/decision_leaks.log</code>.</div>
+                    </div>
+
+                    <div class="section-title">Звонки</div>
+                    <label class="switch">
+                        <input type="checkbox" name="decision_call_check" {{ 'checked' if ds.get('decision_call_check') }}>
+                        <span class="track"></span><span>Решать, брать ли трубку</span>
+                    </label>
+                    <div class="field">
+                        <label for="decision_call_prompt">Вопрос о звонке</label>
+                        <textarea name="decision_call_prompt" id="decision_call_prompt" rows="2">{{ ds.get('decision_call_prompt', '') }}</textarea>
+                        <div class="field-hint"><code>{peer}</code> - кто звонит. Если трубку не взять, звонок просто
+                            звонит, пока собеседник не сбросит.</div>
+                    </div>
+                </div>
+
                 <!-- ---------- Медиа ---------- -->
                 <div class="tab-panel" id="tab-media">
                     <div class="field">
@@ -526,6 +767,51 @@
                                    {{ 'checked' if chat_settings.get('can_see_files_pdf', True) }}>
                             <span class="track"></span><span>Читает PDF</span>
                         </label>
+                    </div>
+
+                    <input type="hidden" name="media_form_present" value="1">
+                    <div class="section-title">Токены картинок и видео</div>
+                    <div class="grid-2">
+                        <div class="field">
+                            <label for="media_image_resolution">Детализация картинок для модели</label>
+                            <select name="media_image_resolution" id="media_image_resolution">
+                                {% for value, label in [('', 'Как у модели'), ('low', 'Низкая'), ('medium', 'Средняя'), ('high', 'Высокая')] %}
+                                    <option value="{{ value }}" {{ 'selected' if (chat_settings.get('media_image_resolution') or '') == value }}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                            <div class="field-hint">Gemini 3: картинка ~1070 токенов, на «Низкой» ~270, текст на ней читается хуже.
+                                У GPT «Низкая» - <code>detail: low</code>. Стикеры-картинки тоже.</div>
+                        </div>
+                        <div class="field">
+                            <label for="media_video_fps">Кадров в секунду из видео</label>
+                            <input type="number" name="media_video_fps" id="media_video_fps" min="0.05" max="24" step="any"
+                                   value="{{ chat_settings.get('media_video_fps', 1.0) }}">
+                            <div class="field-hint">Настройка Gemini API, по умолчанию 1. Кадр ~66 токенов: минута видео при 1 -
+                                ~4000 токенов, при 0.25 - ~1000. Звук видео слышен при любом значении.</div>
+                        </div>
+                    </div>
+
+                    <div class="section-title">Сжатие файлов перед отправкой</div>
+                    <div class="field-hint" style="margin:-4px 0 8px;">Уменьшает вес запроса и время отправки. Токены Gemini 3
+                        от размера картинки не зависят, у GPT - зависят. Сжатая копия хранится в кэше медиа. 0 - не сжимать.</div>
+                    <div class="grid-2">
+                        <div class="field">
+                            <label for="media_image_max_side">Картинки: длинная сторона, px</label>
+                            <input type="number" name="media_image_max_side" id="media_image_max_side" min="0" max="8192" step="1"
+                                   value="{{ chat_settings.get('media_image_max_side', 0) }}">
+                        </div>
+                        <div class="field">
+                            <label for="media_image_quality">Качество JPEG</label>
+                            <input type="number" name="media_image_quality" id="media_image_quality" min="30" max="95" step="1"
+                                   value="{{ chat_settings.get('media_image_quality', 85) }}">
+                        </div>
+                        <div class="field">
+                            <label for="media_video_max_height">Видео: высота, px</label>
+                            <input type="number" name="media_video_max_height" id="media_video_max_height" min="0" max="2160" step="1"
+                                   value="{{ chat_settings.get('media_video_max_height', 0) }}">
+                            <div class="field-hint">Заодно в файле остаётся меньше кадров: вдвое больше, чем берёт модель,
+                                но не меньше 2 в секунду. Например, 480.</div>
+                        </div>
                     </div>
                 </div>
 
@@ -567,7 +853,7 @@
                         <label for="voice_tts_model">Модель озвучки</label>
                         <select name="voice_tts_model" id="voice_tts_model">
                             {# Фолбэк на случай, если JS не успел подтянуть каталог. #}
-                            <option value="{{ chat_settings.get('voice_tts_model', 'gemini-3.8-flash-tts') }}">{{ chat_settings.get('voice_tts_model', 'gemini-3.8-flash-tts') }}</option>
+                            <option value="{{ chat_settings.get('voice_tts_model', default_tts_model) }}">{{ chat_settings.get('voice_tts_model', default_tts_model) }}</option>
                         </select>
                         <div class="field-hint" id="voice-tts-hint">Если у модели кончится квота, озвучка пойдёт дальше по TTS-лестнице ai_router. Квоты Google считаются на проект, а не на ключ: ключи одного проекта делят лимит.</div>
                     </div>
@@ -658,11 +944,63 @@
 
                     <div class="field">
                         <label for="calls_live_model">Live-модель Gemini</label>
+                        {% set cur_live_model = chat_settings.get('calls_live_model', default_live_model) %}
                         <select name="calls_live_model" id="calls_live_model">
                             {# Фолбэк на случай, если JS не успел подтянуть каталог. #}
-                            <option value="{{ chat_settings.get('calls_live_model', 'gemini-3.8-live') }}">{{ chat_settings.get('calls_live_model', 'gemini-3.8-live') }}</option>
+                            <option value="{{ cur_live_model }}">{{ cur_live_model }}</option>
                         </select>
-                        <div class="field-hint">Серии <code>-live</code> и <code>native-audio</code>. Бесплатные ключи считают только TPM.</div>
+                        <div class="field-hint" id="calls-live-model-hint">Серии <code>-live</code>, <code>native-audio</code> и полнодуплексная <code>gemini-live-duplex-1</code> (Live Interactions API с видео и естественными перебиваниями).</div>
+                    </div>
+
+                    <div id="calls-duplex-options" {% if 'duplex' not in (cur_live_model or '')|lower %}hidden{% endif %}>
+                        <div class="field-row">
+                            <div class="field">
+                                <label for="calls_duplex_thinking_level">Размышления Duplex 1</label>
+                                {% set duplex_think = chat_settings.get('calls_duplex_thinking_level', 'medium') %}
+                                <select name="calls_duplex_thinking_level" id="calls_duplex_thinking_level">
+                                    <option value="medium" {{ 'selected' if duplex_think != 'low' }}>Средний (по умолчанию)</option>
+                                    <option value="low" {{ 'selected' if duplex_think == 'low' }}>Низкий (быстрее реакция)</option>
+                                </select>
+                                <div class="field-hint">Duplex 1 поддерживает <code>low</code> и <code>medium</code> (<code>minimal</code> API отклоняет).</div>
+                            </div>
+                        </div>
+                        <label class="switch">
+                            <input type="checkbox" name="calls_duplex_proactive_audio" id="calls_duplex_proactive_audio"
+                                   {{ 'checked' if chat_settings.get('calls_duplex_proactive_audio', True) }}>
+                            <span class="track"></span>
+                            <span>Проактивный голос / активное слушание (Duplex 1)</span>
+                        </label>
+                        <label class="switch">
+                            <input type="checkbox" name="calls_duplex_proactive_video" id="calls_duplex_proactive_video"
+                                   {{ 'checked' if chat_settings.get('calls_duplex_proactive_video', True) }}>
+                            <span class="track"></span>
+                            <span>Проактивно реагировать на камеру и экран (Duplex 1)</span>
+                        </label>
+                    </div>
+
+                    <label class="switch">
+                        <input type="checkbox" name="calls_video_enabled" id="calls_video_enabled"
+                               {{ 'checked' if chat_settings.get('calls_video_enabled', True) }}>
+                        <span class="track"></span>
+                        <span>Видеозвонки: бот видит камеру и демонстрацию экрана собеседника</span>
+                    </label>
+                    <div class="field-hint" style="margin-top:-6px">Работает с Duplex 1 и другими Live-моделями. Собеседник может включить камеру или экран в любой момент звонка.</div>
+
+                    <label class="switch">
+                        <input type="checkbox" name="calls_outgoing_video" id="calls_outgoing_video"
+                               {{ 'checked' if chat_settings.get('calls_outgoing_video', False) }}>
+                        <span class="track"></span>
+                        <span>Звонить с видео по кнопке «Позвонить» (виртуальная камера бота)</span>
+                    </label>
+                    <div class="field-hint" style="margin-top:-6px">Отдельная кнопка «Видеозвонок» в шапке всегда начинает звонок с видео независимо от этой галочки.</div>
+
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="calls_video_fps">Частота кадров видео для модели (FPS)</label>
+                            <input type="number" name="calls_video_fps" id="calls_video_fps" min="0.2" max="2.0" step="0.1"
+                                   value="{{ chat_settings.get('calls_video_fps', 1.0) }}">
+                            <div class="field-hint">Обычно 1.0 кадр/сек (Duplex 1 принимает не чаще 1 FPS на поток).</div>
+                        </div>
                     </div>
 
                     <div class="field">
@@ -670,6 +1008,13 @@
                         <textarea name="calls_phone_prompt" id="calls_phone_prompt" rows="6"
                                 >{{ chat_settings.get('calls_phone_prompt', '') }}</textarea>
                         <div class="field-hint">Полностью задаёт правила разговора.</div>
+                    </div>
+
+                    <div class="field">
+                        <label for="calls_hang_up_prompt">Когда класть трубку</label>
+                        <textarea name="calls_hang_up_prompt" id="calls_hang_up_prompt" rows="4"
+                                >{{ chat_settings.get('calls_hang_up_prompt', '') }}</textarea>
+                        <div class="field-hint">Пусто - бот сам трубку не кладёт: звонок кончается, когда положит собеседник или сработает таймаут.</div>
                     </div>
 
                     <label class="switch">
@@ -688,9 +1033,15 @@
                         <input type="checkbox" name="calls_memory_transcript"
                                {{ 'checked' if chat_settings.get('calls_memory_transcript', True) }}>
                         <span class="track"></span>
-                        <span>Писать в память транскрипт разговора</span>
+                        <span>Запоминать содержание разговора</span>
                     </label>
                     <div class="field-hint" style="margin-top:-6px">Выключено - в памяти остаётся только факт звонка: дата, длительность, кто кому. Содержимое разговора не запоминается.</div>
+                    <div class="field">
+                        <label for="calls_memory_summary_prompt">Промпт пересказа звонка для памяти</label>
+                        <textarea name="calls_memory_summary_prompt" id="calls_memory_summary_prompt" rows="4"
+                                >{{ chat_settings.get('calls_memory_summary_prompt', '') }}</textarea>
+                        <div class="field-hint">Расшифровку пересказывают модели памяти персонажа, в память идёт шапка звонка и пересказ. Модель не ответила - только шапка. Пусто - последние реплики как есть. Маркеры {name} и {peer}.</div>
+                    </div>
 
                     <div class="field-row">
                         <div class="field">
@@ -735,6 +1086,117 @@
                                    placeholder="как в чате: {{ chat_settings.get('num_messages_to_fetch', 65) }}"
                                    value="{{ chat_settings.get('calls_history_recent_messages') or '' }}">
                             <div class="field-hint">Пусто или 0 - столько же, сколько «сообщений истории» в табе «Генерация».</div>
+                        </div>
+                    </div>
+
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="calls_silence_nudge_s">Напомнить о себе при молчании, сек</label>
+                            <input type="number" name="calls_silence_nudge_s" id="calls_silence_nudge_s" min="0" max="600"
+                                   value="{{ chat_settings.get('calls_silence_nudge_s', 0) }}">
+                            <div class="field-hint">Если в обычном звонке собеседник молчит столько секунд, бот сам подаст голос. 0 - выключено.</div>
+                        </div>
+                        <div class="field">
+                            <label for="calls_silence_nudge_text">Сигнал тишины в Live-сессию</label>
+                            <input type="text" name="calls_silence_nudge_text" id="calls_silence_nudge_text"
+                                   value="{{ chat_settings.get('calls_silence_nudge_text', '...') }}">
+                            <div class="field-hint">Что отправлять модели при молчании (по умолчанию <code>...</code>).</div>
+                        </div>
+                    </div>
+
+                    <div class="section-title">Групповые голосовые чаты (войс-чаты)</div>
+                    <div class="field-hint">Отдельные пороги и поведение для групповых войс-чатов. Кнопка «Войс-чат» появляется в шапке любой группы.</div>
+
+                    <label class="switch">
+                        <input type="checkbox" name="group_calls_auto_join" id="group_calls_auto_join"
+                               {{ 'checked' if chat_settings.get('group_calls_auto_join') }}>
+                        <span class="track"></span>
+                        <span>Автоматически заходить в войс-чат по приглашению</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" name="group_calls_auto_start" id="group_calls_auto_start"
+                               {{ 'checked' if chat_settings.get('group_calls_auto_start') }}>
+                        <span class="track"></span>
+                        <span>Создавать новый войс-чат, если активного нет (нужны права админа)</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" name="group_calls_video_enabled" id="group_calls_video_enabled"
+                               {{ 'checked' if chat_settings.get('group_calls_video_enabled', True) }}>
+                        <span class="track"></span>
+                        <span>Видеть видео и демонстрацию экрана участников в войс-чате</span>
+                    </label>
+                    <label class="switch">
+                        <input type="checkbox" name="group_calls_identify_speakers" id="group_calls_identify_speakers"
+                               {{ 'checked' if chat_settings.get('group_calls_identify_speakers', True) }}>
+                        <span class="track"></span>
+                        <span>Различать участников по именам (передавать модели, кто сейчас говорит)</span>
+                    </label>
+                    <div class="field-hint" style="margin-top:-6px">Бот определяет говорящего по потоку Telegram и подсказывает модели имя собеседника, а также пишет имена в транскрипт и память.</div>
+                    <label class="switch">
+                        <input type="checkbox" name="group_calls_noise_gate" id="group_calls_noise_gate"
+                               {{ 'checked' if chat_settings.get('group_calls_noise_gate', True) }}>
+                        <span class="track"></span>
+                        <span>Шумодав (noise gate): глушить фоновый шум ниже порога RMS перед отправкой в Gemini</span>
+                    </label>
+                    <div class="field-hint" style="margin-top:-6px">Полезно в шумных войсах с несколькими микрофонами: пока никто не говорит громче порога RMS, модель получает чистую тишину.</div>
+
+                    <div class="field">
+                        <label for="group_calls_prompt">Инструкции для группового войс-чата</label>
+                        <textarea name="group_calls_prompt" id="group_calls_prompt" rows="4"
+                                >{{ chat_settings.get('group_calls_prompt', '') }}</textarea>
+                        <div class="field-hint">Используется вместо «Инструкций разговора», когда бот сидит в групповом войс-чате.</div>
+                    </div>
+
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="group_calls_speech_rms">Порог шума в группе (RMS)</label>
+                            <input type="number" name="group_calls_speech_rms" id="group_calls_speech_rms" min="50" max="5000" step="25"
+                                   value="{{ chat_settings.get('group_calls_speech_rms', 450) }}">
+                            <div class="field-hint">Отдельный порог для групповых войсов (по умолчанию 450 - чуть строже, чем в личном звонке).</div>
+                        </div>
+                        <div class="field">
+                            <label for="group_calls_vad_sensitivity">Чувствительность VAD Gemini</label>
+                            {% set vad_sens = chat_settings.get('group_calls_vad_sensitivity', 'low') %}
+                            <select name="group_calls_vad_sensitivity" id="group_calls_vad_sensitivity">
+                                <option value="low" {{ 'selected' if vad_sens != 'high' }}>Низкая (меньше ложных перебиваний)</option>
+                                <option value="high" {{ 'selected' if vad_sens == 'high' }}>Высокая (быстрее реагирует)</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="group_calls_reply_pause_ms">Пауза перед ответом в группе, мс</label>
+                            <input type="number" name="group_calls_reply_pause_ms" id="group_calls_reply_pause_ms" min="100" max="5000" step="50"
+                                   value="{{ chat_settings.get('group_calls_reply_pause_ms', 900) }}">
+                            <div class="field-hint">Сколько тишины ждать перед репликой, чтобы не влезать в паузы между участниками.</div>
+                        </div>
+                        <div class="field">
+                            <label for="group_calls_barge_in_ms">Перебить бота в группе, мс</label>
+                            <input type="number" name="group_calls_barge_in_ms" id="group_calls_barge_in_ms" min="0" max="5000" step="50"
+                                   value="{{ chat_settings.get('group_calls_barge_in_ms', 600) }}">
+                            <div class="field-hint">Сколько говорить без паузы, чтобы бот замолчал. 0 - договаривает начатое.</div>
+                        </div>
+                    </div>
+
+                    <div class="field-row">
+                        <div class="field">
+                            <label for="group_calls_max_duration_s">Макс. длительность в группе, сек</label>
+                            <input type="number" name="group_calls_max_duration_s" id="group_calls_max_duration_s" min="0"
+                                   value="{{ chat_settings.get('group_calls_max_duration_s', 1800) }}">
+                            <div class="field-hint">0 - без ограничения.</div>
+                        </div>
+                        <div class="field">
+                            <label for="group_calls_silence_timeout_s">Таймаут тишины в группе, сек</label>
+                            <input type="number" name="group_calls_silence_timeout_s" id="group_calls_silence_timeout_s" min="0"
+                                   value="{{ chat_settings.get('group_calls_silence_timeout_s', 0) }}">
+                            <div class="field-hint">0 - не выходить из войса по тишине.</div>
+                        </div>
+                        <div class="field">
+                            <label for="group_calls_silence_nudge_s">Подать голос в тишине, сек</label>
+                            <input type="number" name="group_calls_silence_nudge_s" id="group_calls_silence_nudge_s" min="0" max="600"
+                                   value="{{ chat_settings.get('group_calls_silence_nudge_s', 0) }}">
+                            <div class="field-hint">Если вся комната молчит столько секунд, бот сам скажет что-нибудь. 0 - выключено.</div>
                         </div>
                     </div>
                 </div>

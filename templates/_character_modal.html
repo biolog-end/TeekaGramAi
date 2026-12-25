@@ -58,6 +58,37 @@
                         память переходит к следующей модели и в платные токены не уходит.</div>
                 </div>
 
+                <div class="field">
+                    <div class="section-title">Запись в память</div>
+                    <label class="switch">
+                        <input type="checkbox" name="memory_write_decision" {{ 'checked' if active_character_data.get('memory_write_decision') }}>
+                        <span class="track"></span><span>Сначала спросить Decision-модель, есть ли что запоминать</span>
+                    </label>
+                    <div class="field-hint" style="margin:-4px 0 0 42px;">Для автоматических записей: из переписки и после разговора
+                        в личке. Если нового и важного нет, запись пропускается, и эти сообщения больше не разбираются.
+                        Ручную «Записать в память» и строки о звонках не проверяет.</div>
+                </div>
+
+                <div class="field">
+                    <div class="section-title">Сжатие памяти</div>
+                    <input type="hidden" name="memory_compress_present" value="1">
+                    <div class="field">
+                        <label for="memory_compress_every">Сжимать раз в N пополнений</label>
+                        <input type="number" name="memory_compress_every" id="memory_compress_every" min="0" step="1"
+                               style="max-width:140px;" value="{{ active_character_data.get('memory_compress_every', 0) or 0 }}">
+                        <div class="field-hint">Пополнение - новое воспоминание из переписки, строка о звонке или о бане.
+                            Модели для памяти переписывают её короче, а бот тем временем продолжает переписку.
+                            0 - не сжимать. С прошлого сжатия: {{ active_character_data.get('memory_additions', 0) or 0 }}.</div>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" name="memory_compress_decision" {{ 'checked' if active_character_data.get('memory_compress_decision') }}>
+                        <span class="track"></span><span>Сначала спросить Decision-модель, пора ли</span>
+                    </label>
+                    <div class="field-hint" style="margin:-4px 0 0 42px;">Если она ответит «рано», спросит снова на следующем пополнении.
+                        Промпты сжатия - в «Промптах для служебных задач». Прежняя версия памяти сохраняется
+                        у персонажа в <code>memory_prompt_before_compress</code>.</div>
+                </div>
+
                 <details class="adv">
                     <summary>Промпты для служебных задач</summary>
                     <div>
@@ -104,8 +135,26 @@
                             </div>
                         </div>
                         <div class="field tone-summary">
-                            <label for="memory_update_prompt">Промпт сжатия памяти</label>
+                            <label for="memory_update_prompt">Промпт записи в память</label>
                             <textarea name="memory_update_prompt" id="memory_update_prompt" rows="6">{{ active_character_data.memory_update_prompt }}</textarea>
+                            <div class="field-hint">Как из переписки получается новое воспоминание.</div>
+                        </div>
+                        <div class="field tone-summary">
+                            <label for="memory_write_decision_prompt">Вопрос Decision перед записью</label>
+                            <textarea name="memory_write_decision_prompt" id="memory_write_decision_prompt" rows="2">{{ active_character_data.get('memory_write_decision_prompt', '') }}</textarea>
+                            <div class="field-hint">Decision видит нынешнюю память и переписку. Ответ «да» с вероятностью
+                                от 0.5 - записывать. Пусто - записывать всегда.</div>
+                        </div>
+                        <div class="field tone-summary">
+                            <label for="memory_compress_prompt">Промпт сжатия памяти</label>
+                            <textarea name="memory_compress_prompt" id="memory_compress_prompt" rows="6">{{ active_character_data.get('memory_compress_prompt', '') }}</textarea>
+                            <div class="field-hint">Вся память уходит модели одним сообщением. <code>{name}</code> - имя
+                                персонажа, <code>{character_personality}</code> - его личность.</div>
+                        </div>
+                        <div class="field tone-summary">
+                            <label for="memory_compress_decision_prompt">Вопрос Decision перед сжатием</label>
+                            <textarea name="memory_compress_decision_prompt" id="memory_compress_decision_prompt" rows="2">{{ active_character_data.get('memory_compress_decision_prompt', '') }}</textarea>
+                            <div class="field-hint">Ответ «да» с вероятностью от 0.5 - сжимать.</div>
                         </div>
                     </div>
                 </details>

@@ -10,6 +10,7 @@ import asyncio
 from collections import deque
 from datetime import datetime, timezone
 import logging
+import math
 import queue
 import re
 import threading
@@ -506,6 +507,9 @@ class ScatteredRun:
             chat_id, phase, message, **details)
         progress('scattered_queue', 'Поток свободен, проверяю сообщения.')
         while not stop.is_set():
+            if state.away_until > time.monotonic():
+                # Decision увёл персонажа из чата: поток не держим до его возвращения.
+                return state.away_until if math.isfinite(state.away_until) else None
             settings = settings_manager.get_chat_settings(chat_id)
             character_id = settings.get('active_character_id')
             character = character_utils.get_character(character_id) if character_id else None

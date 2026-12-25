@@ -89,6 +89,27 @@
                         <label for="describe-limit">Сколько последних сообщений просмотреть</label>
                         <input type="number" id="describe-limit" value="100" min="1" max="500">
                     </div>
+                    <div class="field">
+                        <label for="describe-batch-size">Размер пачки (стикеров за запрос)</label>
+                        <input type="number" id="describe-batch-size"
+                               value="{{ (sticker_describer_settings.batch_size if sticker_describer_settings else 12) }}"
+                               min="{{ sticker_batch_min or 1 }}" max="{{ sticker_batch_max or 50 }}">
+                        <div class="field-hint">Сколько новых стикеров уходит модели за один запрос ({{ sticker_batch_min or 1 }}–{{ sticker_batch_max or 50 }}). Меньше пачка — быстрее ответ.</div>
+                    </div>
+                </div>
+                <div class="field">
+                    <label for="describe-model">Модель для описания стикеров</label>
+                    {% set saved_sticker_model = (sticker_describer_settings.model_name if sticker_describer_settings else '') %}
+                    <select id="describe-model" data-saved-model="{{ saved_sticker_model }}">
+                        <option value="" {{ 'selected' if not saved_sticker_model }}>Авто (модель чата / Gemini по умолчанию)</option>
+                        {% if saved_sticker_model and saved_sticker_model not in model_options|map(attribute='id')|list %}
+                        <option value="{{ saved_sticker_model }}" selected>{{ saved_sticker_model }} (сохранена ранее)</option>
+                        {% endif %}
+                        {% for model in model_options %}
+                        <option value="{{ model.id }}" {{ 'selected' if model.id == saved_sticker_model }}>{{ model.provider|upper }} · {{ model.label }} · {{ model.price }} · {{ ('есть Free Tier' if model.provider == 'gemini' else 'бесплатная') if model.free_tier else ('платная' if model.free_tier is sameas false else 'тариф неизвестен') }}{% if model.get('access_note') %} · {{ model.access_note }}{% endif %}</option>
+                        {% endfor %}
+                    </select>
+                    <div class="field-hint">Общая настройка для всех чатов и инстансов. Если выбрано «Авто», используется Gemini-модель чата или базовая Gemini.</div>
                 </div>
                 <div class="field">
                     <label for="describe-system-prompt">Системный текст оценщика</label>
@@ -125,8 +146,8 @@
                 </div>
                 <div class="btn-row">
                     <button type="button" class="btn btn-primary" id="describe-find">Найти стикеры</button>
-                    <button type="button" class="btn" id="describe-prompt-save">Сохранить текст</button>
-                    <button type="button" class="btn" id="describe-prompt-reset">Сбросить по умолчанию</button>
+                    <button type="button" class="btn" id="describe-prompt-save">Сохранить настройки</button>
+                    <button type="button" class="btn" id="describe-prompt-reset">Сбросить текст по умолчанию</button>
                 </div>
                 <div class="field-hint" id="describe-status" style="margin-top:10px;"></div>
                 <div class="field sticker-ai-stage" id="describe-candidates-section" hidden>
@@ -135,7 +156,18 @@
                     <div class="sticker-reference-grid" id="describe-candidates-grid"></div>
                     <div class="btn-row" style="margin-top:10px;">
                         <button type="button" class="btn btn-primary" id="describe-run" hidden>Отправить нейросети</button>
+                        <button type="button" class="btn btn-danger" id="describe-stop" hidden>Остановить после текущей пачки</button>
                     </div>
+                </div>
+                <div class="sticker-live-box" id="describe-live-box" hidden>
+                    <div class="sticker-live-head">
+                        <span class="sticker-live-dot" aria-hidden="true"></span>
+                        <span class="sticker-live-model" id="describe-live-model">Ожидание…</span>
+                        <span class="sticker-live-timer" id="describe-live-timer">0:00</span>
+                    </div>
+                    <div class="sticker-live-batch" id="describe-live-batch"></div>
+                    <div class="sticker-live-detail" id="describe-live-detail"></div>
+                    <div class="sticker-live-thumbs" id="describe-live-thumbs"></div>
                 </div>
                 <div class="field sticker-ai-stage" id="describe-result-section" hidden>
                     <label>Добавлено после ответа нейросети</label>

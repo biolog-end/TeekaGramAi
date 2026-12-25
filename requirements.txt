@@ -14,9 +14,10 @@ emoji>=2.8.0
 
 # Новый SDK Google - именно он даёт "from google import genai".
 # Старый пакет google-generativeai объявлен устаревшим и НЕ подходит.
-# Если он остался с прошлых версий, его лучше снести:
+# >=3.11 нужен для Live Interactions API (gemini-live-duplex-1).
+# Если старый пакет остался с прошлых версий, его лучше снести:
 #     pip uninstall google-generativeai
-google-genai>=1.20.0
+google-genai>=3.11
 
 # OpenAI: нужен Responses API (client.responses), он появился в 1.66.
 openai>=1.66.0

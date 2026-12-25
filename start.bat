@@ -51,8 +51,8 @@ if errorlevel 1 (
 :: Общие библиотеки нейросетей - одна копия на все проекты пользователя:
 :: учёт квот Gemini и OpenAI и хранилище ключей с перебором ключей и моделей.
 call :ensure_lib openai_budget openai-budget "0,2" || exit /b 1
-call :ensure_lib gemini_budget gemini-budget "0,3" || exit /b 1
-call :ensure_lib ai_router ai-router "0,1" || exit /b 1
+call :ensure_lib gemini_budget gemini-budget "0,4" || exit /b 1
+call :ensure_lib ai_router ai-router "0,2" || exit /b 1
 
 python main.py --auto-account %*
 set "APP_EXIT_CODE=%ERRORLEVEL%"

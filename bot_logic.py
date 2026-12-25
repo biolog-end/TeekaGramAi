@@ -2,6 +2,7 @@ import threading
 import asyncio
 import time
 import logging
+import math
 import random
 import os
 import re
@@ -17,12 +18,15 @@ import voice_messages
 import neuro_timer
 import bot_commands
 import bot_menu
+import decision_gate
 import inline_buttons
-from settings_manager import DEFAULT_CHAT_SETTINGS, get_chat_settings
+from settings_manager import DEFAULT_CHAT_SETTINGS, get_chat_settings, stickers_for_request
+import sticker_store
 from text_utils import (
     parse_time_from_message,
     replace_standalone_sticker_names,
     split_message_by_limit,
+    NEUTRAL_REACTION,
     VALID_REACTIONS,
 )
 from reply_protocol import ANSWER_RE, extract_reply, strip_system_lines, split_outside_reply
@@ -41,9 +45,12 @@ from telegram_utils import (
     send_images_with_caption,
     send_telegram_reaction,
     max_send_duration,
+    go_offline,
 )
 from gemini_utils import build_generation_config, BASE_GEMENI_MODEL
 from sticker_guard import generate_with_sticker_guard
+import thought_guard
+import whispers
 from auto_chat_cycle import (AutoChatDecision, AutoChatState, AutoTarget, check_auto_chat,
                              register_chat, unregister_chat, notify_chat)
 TELAGRAMM_API_ID = os.getenv('TELAGRAMM_API_ID')
@@ -150,10 +157,56 @@ def _bundle_image_tasks(tasks):
     return result
 
 
-def send_generated_reply(chat_id: int, message_text: str, settings: dict = None, progress=None, stop_event=None):
+class StickerPicker:
+    """Какой стикер уйдёт на место sticker() / sticker(набор): решает Decision.
+
+    Без history (ручная отправка) контекст загружается при первом стикере, а вопрос
+    «уместен ли» не задаётся: текст с sticker() отправил сам пользователь.
+    """
+
+    def __init__(self, chat_id, settings, character=None, chat_name=None, history=None):
+        self.chat_id, self.settings = chat_id, settings
+        self.character, self.chat_name, self.history = character, chat_name, history
+        self.check_fit = history is not None
+        self.sent = []
+
+    def _load(self):
+        self.character = character_utils.get_character(self.settings.get('active_character_id')) or {}
+        info, _ = run_in_telegram_loop(get_chat_info(self.chat_id))
+        self.chat_name = (info or {}).get('name', str(self.chat_id))
+        limit = self.settings.get('num_messages_to_fetch', DEFAULT_CHAT_SETTINGS['num_messages_to_fetch'])
+        history, _ = run_in_telegram_loop(get_formatted_history(
+            self.chat_id, limit=limit, settings=self.settings, download_media=False, acknowledge=False))
+        self.history = history or []
+
+    def pick(self, index, tasks, progress=None):
+        """Кодовое имя для задачи index или None - стикер не отправлять."""
+        if self.history is None:
+            self._load()
+        stickers = [item for item in stickers_for_request(
+            self.character.get('enabled_sticker_packs'), tasks[index]['content'])
+            if item['codename'] not in self.sent]
+        if not stickers:
+            return None
+        before = [SendReview.visible(task) for task in tasks[:index] if task['type'] in ('text', 'voice', 'images')]
+        rest = [SendReview.visible(task) for task in tasks[index:] if task['type'] in ('text', 'voice', 'images')]
+        lines = [text for text in before or rest if text] + [f'sticker({name})' for name in self.sent]
+        codename = decision_gate.pick_sticker(
+            self.settings, self.history, self.character, self.chat_name, '\n'.join(lines),
+            stickers, check_fit=self.check_fit, progress=progress)
+        if codename:
+            self.sent.append(codename)
+        return codename
+
+
+def send_generated_reply(chat_id: int, message_text: str, settings: dict = None, progress=None, stop_event=None,
+                         review=None, sticker_picker=None):
     """
     Централизованная функция для отправки сгенерированного ответа.
     Обрабатывает команды react(), разделитель {split}, команды sticker() и смешанный контент.
+    review - проверки Decision (`SendReview`): всех частей перед отправкой и
+    оставшихся частей, если во время отправки пришло новое сообщение.
+    sticker_picker - выбор стикеров через Decision с историей хода (`StickerPicker`).
     """
 
     if not message_text or not message_text.strip():
@@ -170,8 +223,11 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
     if stop_event is not None:
         settings_to_use = {**settings_to_use, '_send_stop_event': stop_event}
 
+    if sticker_picker is None and decision_gate.picks_stickers(settings_to_use):
+        sticker_picker = StickerPicker(chat_id, settings_to_use)
+
     try:
-        message_text = replace_standalone_sticker_names(message_text)
+        message_text = replace_standalone_sticker_names(message_text, skip_packs=sticker_picker is not None)
     except Exception as e:
         logging.error(f"Ошибка при исправлении имен стикеров: {e}", exc_info=True)
 
@@ -205,9 +261,9 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
                 continue
 
             if emoji_str not in VALID_REACTIONS:
-                new_emoji = random.choice(VALID_REACTIONS)
-                logging.warning(f"Невалидный эмодзи для реакции '{emoji_str}'. Заменен на случайный: '{new_emoji}'.")
-                emoji_str = new_emoji
+                logging.warning(f"Невалидный эмодзи для реакции '{emoji_str}'. "
+                                f"Заменён на нейтральный: '{NEUTRAL_REACTION}'.")
+                emoji_str = NEUTRAL_REACTION
             
             reaction_tasks.append({"type": "reaction", "message_id": msg_id, "emoji": emoji_str})
 
@@ -223,11 +279,12 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
 
 
     # Принимаем и старое `sticker(codename)`, и новое `sticker(id=NNN[, codename=…])`
-    # - с двумя формами через опциональный префикс id=. Плюс image(codename) для картинок
+    # - с двумя формами через опциональный префикс id=. Пустые скобки sticker() - «любой стикер»,
+    # его выбирает Decision. Плюс image(codename) для картинок
     # из data/images/. Обе команды парсятся одной регуляркой - иначе порядок «текст-стикер-
     # картинка» пришлось бы восстанавливать двумя проходами.
     sticker_pattern = (r"(?:(sticker)|(image))\s*\(\s*"
-                       r"(?:id\s*=\s*([^)]*)|([\w\d_-]+))\s*\)"
+                       r"(?:id\s*=\s*([^)]*)|([\w\d_-]*))\s*\)"
                        r"(?:\s*-\s*не удалось загрузить\.?)?")
     split_separator = "{split}"
 
@@ -286,7 +343,12 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
                     # для целого положительного Telegram id; мусорная команда исчезает.
                     sticker_id_text = sticker_id_raw.split(',', 1)[0].strip()
                     if sticker_id_text.isdigit() and int(sticker_id_text) > 0:
-                        tasks_to_send.append({"type": "sticker_id", "content": int(sticker_id_text)})
+                        if sticker_picker is not None and not settings_to_use.get('stickers_as_images'):
+                            # Модель скопировала строку своего стикера из истории: картинок она не видит.
+                            known_name = sticker_store.find_by_id(sticker_id_text)[0]
+                            tasks_to_send.append({"type": "sticker", "content": known_name or ''})
+                        else:
+                            tasks_to_send.append({"type": "sticker_id", "content": int(sticker_id_text)})
                 elif is_sticker:
                     tasks_to_send.append({"type": "sticker", "content": codename})
                 else:
@@ -313,13 +375,17 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
         auto_activity.emit(progress, 'error', str(err), level='error')
         return False, str(err)
     logging.info(f"Будет выполнено {len(tasks_to_send)} задач на отправку в чат {chat_id}.")
-    
+    if review is not None and not review.before_send(tasks_to_send):
+        return True, None
+
     all_success = True
     first_error_message = None
 
     for i, task in enumerate(tasks_to_send):
         if stop_event is not None and stop_event.is_set():
             return False, 'Отправка отменена: авто-режим остановлен.'
+        if review is not None and i > 0 and not review.before_part(i, tasks_to_send):
+            break
         kind = task['type']
         preview = (f"react({task['message_id']})[{task['emoji']}]" if kind == 'reaction'
                    else f"press({task['message_id']})[{task['choice']}]" if kind == 'press'
@@ -357,8 +423,14 @@ def send_generated_reply(chat_id: int, message_text: str, settings: dict = None,
                 logging.warning(f"Голосовое в чат {chat_id}: {error_message}")
 
         elif task["type"] == "sticker":
-            logging.info(f"Отправка стикера '{task['content']}' в чат {chat_id}.")
-            success, error_message = run_in_telegram_loop(send_sticker_by_codename(chat_id, task["content"], settings=settings_to_use, progress=progress))
+            codename = task['content']
+            if sticker_picker is not None:
+                codename = sticker_picker.pick(i, tasks_to_send, progress)
+            if sticker_picker is not None and not codename:
+                success, error_message = True, 'Стикер не отправлен: Decision ничего не выбрал'
+            else:
+                logging.info(f"Отправка стикера '{codename}' в чат {chat_id}.")
+                success, error_message = run_in_telegram_loop(send_sticker_by_codename(chat_id, codename, settings=settings_to_use, progress=progress))
 
             if success and error_message:
                 logging.warning(f"Задача отправки стикера '{task['content']}' пропущена: {error_message}")
@@ -522,35 +594,66 @@ def _anchor_visible(history, anchor):
 
 def _auto_memory_step(state, history, character_id, character_data, chat_name, chat_id, model,
                       settings, progress):
-    """Автопамять: сжимает прошлое окно истории, когда его якорь уходит из выборки."""
+    """Автопамять: сжимает прошлое окно истории, когда его якорь уходит из выборки.
+
+    Воспоминание пишется в фоновом потоке, ход его не ждёт. Итог забирает следующий ход:
+    якорь и снимок меняет только поток авто-режима.
+    """
+    job = state.memory_job
+    if job:
+        if not job['done'].is_set():
+            return
+        state.memory_job = None
+        if job['error']:
+            state.memory_retry_at = job['finished_at'] + MEMORY_RETRY_DELAY_S
+        else:
+            # Следующее воспоминание - когда из окна уйдёт последнее уже разобранное
+            # сообщение, а не самое старое: иначе окна почти целиком повторяются.
+            newest = _history_newest_anchor(job['snapshot'])
+            state.memory_anchor = newest if _anchor_visible(history, newest) else _history_anchor(history)
+            state.memory_retry_at = 0.0
     if not state.memory_anchor:
         state.memory_anchor = _history_anchor(history)
         state.memory_snapshot = history
-    elif not _anchor_visible(history, state.memory_anchor):
-        if time.monotonic() >= state.memory_retry_at:
-            memory_chain = character_utils.memory_model_chain(character_data)
-            progress('memory', f'Обновляю память персонажа: {" → ".join(memory_chain)}',
-                     model=memory_chain[0] if memory_chain else None)
-            snapshot = state.memory_snapshot or history
-            _, memory_error = character_utils.update_character_memory(
-                character_id=character_id, chat_name=chat_name, is_group=chat_id < 0,
-                chat_history=snapshot, model_name=model,
-                allow_paid_overage=bool(settings.get('allow_paid_overage')))
-            if memory_error:
-                # Не повторяем на каждом ходу: каждая попытка тратит квоту всей цепочки.
-                state.memory_retry_at = time.monotonic() + MEMORY_RETRY_DELAY_S
-                progress('error', f'Ошибка обновления памяти: {memory_error}. '
-                         f'Повтор не раньше чем через {MEMORY_RETRY_DELAY_S // 60} мин.', level='error')
-            else:
-                # Следующее воспоминание - когда из окна уйдёт последнее уже сохранённое
-                # сообщение, а не самое старое: иначе окна почти целиком повторяются.
-                newest = _history_newest_anchor(snapshot)
-                state.memory_anchor = newest if _anchor_visible(history, newest) else _history_anchor(history)
-                state.memory_snapshot = history
-                state.memory_retry_at = 0.0
-                progress('memory_done', 'Память персонажа обновлена.')
-    else:
+    elif _anchor_visible(history, state.memory_anchor):
         state.memory_snapshot = history
+    elif time.monotonic() >= state.memory_retry_at:
+        job = {'done': threading.Event(), 'snapshot': state.memory_snapshot or history,
+               'error': None, 'finished_at': 0.0}
+        state.memory_job = job
+        threading.Thread(
+            target=_write_memory, daemon=True, name=f'memory-{chat_id}',
+            args=(job, character_id, character_data, chat_name, chat_id, model, settings,
+                  auto_activity.in_background(progress))).start()
+
+
+def _write_memory(job, character_id, character_data, chat_name, chat_id, model, settings, progress):
+    """Фоновая запись воспоминания по снимку окна."""
+    try:
+        # Свежая запись: character_data хода не видит воспоминаний, добавленных другими чатами.
+        if not decision_gate.worth_remembering(
+                character_utils.get_character(character_id) or character_data,
+                chat_name, chat_id < 0, job['snapshot'], progress):
+            return
+        memory_chain = character_utils.memory_model_chain(character_data)
+        progress('memory', f'Обновляю память персонажа: {" → ".join(memory_chain)}',
+                 model=memory_chain[0] if memory_chain else None)
+        _, job['error'] = character_utils.update_character_memory(
+            character_id=character_id, chat_name=chat_name, is_group=chat_id < 0,
+            chat_history=job['snapshot'], model_name=model,
+            allow_paid_overage=bool(settings.get('allow_paid_overage')))
+        if job['error']:
+            # Не повторяем на каждом ходу: каждая попытка тратит квоту всей цепочки.
+            progress('error', f'Ошибка обновления памяти: {job["error"]}. '
+                     f'Повтор не раньше чем через {MEMORY_RETRY_DELAY_S // 60} мин.', level='error')
+        else:
+            progress('memory_done', 'Память персонажа обновлена.')
+    except Exception as exc:
+        logging.exception('Ошибка фоновой записи памяти персонажа %s', character_id)
+        job['error'] = str(exc) or type(exc).__name__
+    finally:
+        job['finished_at'] = time.monotonic()
+        job['done'].set()
 
 
 def _move_pending_user_to_end(history, marker=None):
@@ -568,17 +671,138 @@ def _move_pending_user_to_end(history, marker=None):
     return result
 
 
+def _alone_in_auto_mode(root_id):
+    """Нигде, кроме этого чата, авто-режим не идёт: статус «в сети» общий на аккаунт."""
+    import scattered_chatting
+    with app_state.auto_mode_lock:
+        others = [chat for chat, info in app_state.auto_mode_workers.items()
+                  if chat != root_id and info.get('status') == 'active']
+    return not others and not scattered_chatting.is_running()
+
+
+def _send_reactions(chat_id, commands, settings, stop_event, progress, send_fn, done_message):
+    success, error = send_fn(chat_id, commands, settings=settings, progress=progress,
+                             stop_event=stop_event)
+    if stop_event.is_set():
+        return 'stopped', None
+    if success:
+        progress('idle', done_message)
+        return 'sent', None
+    progress('error', f'Реакция не поставлена: {error}', level='error')
+    return 'failed', None
+
+
+def _act_on_plan(plan, chat_id, settings, history, state, stop_event, progress, bridge,
+                 send_fn, activity_chat_id):
+    """Ход, на котором Decision выбрал не отвечать текстом.
+
+    Возвращает (outcome, action): `('skipped', ('away', минуты) | ('quit', None) | None)`
+    или исход отправки реакции. Уход в ветке-личке контроллер превращает в выход из неё.
+    """
+    if plan.action == 'react':
+        target = next((entry.get('message_id') for entry in reversed(history)
+                       if entry.get('role') == 'user' and entry.get('message_id')), None)
+        if target and plan.emoji:
+            return _send_reactions(chat_id, f'react({target})[{plan.emoji}]', settings,
+                                   stop_event, progress, send_fn,
+                                   f'Поставил реакцию {plan.emoji} вместо ответа.')
+        progress('idle', 'Decision: реакция, но ставить не на что - промолчу.')
+        return 'skipped', None
+    if plan.action == 'leave':
+        state.away_until = time.monotonic() + plan.minutes * 60
+        state.away_note = ''
+        # Из лички-ветки бот возвращается в основной чат, поэтому из сети не выходит.
+        offline = decision_gate.setting(settings, 'decision_leave_offline') \
+            and chat_id == activity_chat_id and _alone_in_auto_mode(activity_chat_id)
+        if offline:
+            bridge(go_offline(plan.minutes * 60))
+        progress('away', f'Вышел из чата{" и из сети" if offline else ""} на '
+                 f'{plan.minutes:g} мин.', duration_s=plan.minutes * 60)
+        return 'skipped', ('away', plan.minutes)
+    if plan.action == 'quit':
+        state.away_until = math.inf
+        state.away_note = ''
+        progress('away', 'Decision: ушёл из этого разговора насовсем.')
+        return 'skipped', ('quit', None)
+    if plan.pause_s > 0:
+        state.away_until = time.monotonic() + plan.pause_s
+        state.away_note = 'Decision: промолчал и пока не читает чат.'
+        progress('away', f'Decision: прочитал и промолчал, чат не читаю {plan.pause_s:.0f} с.',
+                 duration_s=plan.pause_s)
+        return 'skipped', None
+    progress('idle', 'Decision: прочитал и промолчал.')
+    return 'skipped', None
+
+
+class SendReview:
+    """Проверки Decision внутри send_generated_reply: утечка и устаревшие части.
+
+    Утечка ищется в том, что реально уйдёт в Telegram (команды уже вырезаны).
+    Остальные части проверяются, только если во время отправки пришло входящее.
+    """
+
+    def __init__(self, chat_id, settings, character, chat_name, state, progress, refresh_history):
+        self.chat_id, self.settings, self.character = chat_id, settings, character
+        self.chat_name, self.state, self.progress = chat_name, state, progress
+        self.refresh_history = refresh_history
+        self.blocked = None
+        self.checked_serial = None
+
+    @staticmethod
+    def visible(task):
+        kind = task['type']
+        if kind in ('text', 'voice'):
+            return extract_reply(task['content'])[0]
+        if kind == 'images':
+            return task['content'].get('caption') or ''
+        if kind in ('sticker', 'sticker_id'):
+            return '[стикер]'
+        if kind == 'image':
+            return '[картинка]'
+        return ''
+
+    def before_send(self, tasks):
+        if not decision_gate.setting(self.settings, 'decision_leak_check'):
+            return True
+        texts = [self.visible(task) for task in tasks
+                 if task['type'] in ('text', 'voice', 'images')]
+        self.blocked = decision_gate.find_leak(self.settings, texts, self.character,
+                                               self.chat_name, self.chat_id, self.progress)
+        return self.blocked is None
+
+    def before_part(self, index, tasks):
+        if not decision_gate.setting(self.settings, 'decision_split_check'):
+            return True
+        pending = self.state.pending_incoming()
+        if not pending or pending[0] == self.checked_serial:
+            return True
+        self.checked_serial = pending[0]
+        history = self.refresh_history()
+        if history is None:
+            return True
+        rest = '\n'.join(text for text in (self.visible(task) for task in tasks[index:]) if text)
+        if not rest or decision_gate.still_fits(self.settings, history, self.character,
+                                                self.chat_name, rest, self.progress):
+            return True
+        auto_activity.emit(self.progress, 'decision',
+                           f'Пришло новое сообщение - оставшиеся части ({len(tasks) - index}) '
+                           'уже не к месту, не отправляю.')
+        return False
+
+
 def generate_auto_turn(chat_id, settings, character_id, character_data, state,
                        decision, stop_event, progress, *, prompt_modifier=None,
                        response_parser=None, enable_standard_memory=True,
                        activity_chat_id=None, acknowledge=True,
                        bridge=None, get_history_fn=None, get_info_fn=None,
-                       send_fn=None, system_event=None, button_turns=0):
+                       send_fn=None, system_event=None, button_turns=0, prepared_reply=None):
     """Общая генерация/отправка одного хода обычного и кластерного авто-режима.
 
     system_event - задание для разового хода (отложенная отправка, прощание):
     добавляется в конец истории системным событием от собеседника.
     button_turns - сколько ходов подряд уже вызвано правкой сообщения с кнопками.
+    prepared_reply - готовый текст вместо ответа модели (первое сообщение лички,
+    написанное после write_person()).
     """
     bridge = bridge or run_in_telegram_loop
     get_history_fn = get_history_fn or get_formatted_history
@@ -617,6 +841,30 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
         progress('idle', f'В {chat_name} изменились сообщения; проверю их заново до генерации.')
         return 'obsolete', None
 
+    plan = None
+    react_only = False
+    farewell = ''
+    if decision.trigger in ('incoming', 'pending_incoming') and not system_event \
+            and not prepared_reply:
+        plan = decision_gate.before_turn(settings, history, character_data, chat_name,
+                                         chat_id < 0, progress)
+        # Реакции ставит основная модель: ход генерируется, но уходят только react().
+        react_only = bool(plan) and plan.action == 'react' \
+            and decision_gate.reactions_by_model(settings)
+        # Перед уходом персонаж пишет, почему уходит; уход - после отправки.
+        farewell = decision_gate.farewell_event(settings, plan, character_data, chat_name)
+        if farewell:
+            system_event = farewell
+            progress('decision', 'Decision: ухожу - сначала напишу почему.')
+        elif plan and plan.action != 'reply' and not react_only:
+            return _act_on_plan(plan, chat_id, settings, history, state, stop_event, progress,
+                                bridge, send_fn, activity_chat_id)
+
+    pending_whisper = whispers.get_whisper(chat_id)
+    if pending_whisper:
+        logging.info(f"Шёпот добавлен в промпт для чата {chat_id} (id={pending_whisper['id']}): {pending_whisper['text'][:160]!r}")
+        progress('whisper', f'Использую шёпот для этого ответа: {pending_whisper["text"][:120]}')
+
     prompt = character_utils.get_full_prompt_for_character(
         character_id, chat_name=chat_name, is_group=chat_id < 0,
         chat_context_prompt=settings.get('chat_context_prompt'),
@@ -625,7 +873,9 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
         reply_include_name=bool(settings.get('reply_include_name')),
         inline_buttons=any(message.get('has_buttons') for message in history or []),
         bot_keyboard=bot_menu.buttons_text(chat_id),
-        bot_commands=bot_menu.commands_text(chat_id))
+        bot_commands=bot_menu.commands_text(chat_id),
+        whisper=pending_whisper['text'] if pending_whisper else '',
+        sticker_packs_prompt=decision_gate.sticker_packs_prompt(settings))
     if prompt_modifier:
         prompt, modifier_error = prompt_modifier(prompt, history, chat_info)
         if modifier_error:
@@ -634,6 +884,8 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
     if decision.trigger == 'timeout':
         prompt += '\n\n' + settings.get(
             'auto_mode_no_reply_suffix', DEFAULT_CHAT_SETTINGS['auto_mode_no_reply_suffix'])
+    if react_only:
+        prompt += '\n\n' + decision_gate.react_model_prompt(settings, character_data, chat_name)
 
     if enable_standard_memory and settings.get('enable_auto_memory', True):
         _auto_memory_step(state, history, character_id, character_data, chat_name, chat_id, model,
@@ -662,10 +914,13 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
             'parts': [{'text': f'[Системное событие: {system_event}]'}],
         })
 
-    generated, generation_error, used_model = model_fallbacks.generate(
-        settings, model, prompt.strip(), request_history, chat_id, progress, stop_event,
-        generate_fn=generate_with_sticker_guard, config_fn=build_generation_config)
-    events.publish('keys', key_pool.get_status())
+    if prepared_reply:
+        generated, generation_error, used_model = prepared_reply, None, None
+    else:
+        generated, generation_error, used_model = model_fallbacks.generate(
+            settings, model, prompt.strip(), request_history, chat_id, progress, stop_event,
+            generate_fn=generate_with_sticker_guard, config_fn=build_generation_config)
+        events.publish('keys', key_pool.get_status())
     if generation_error:
         events.publish('generation', {'state': 'error', 'message': generation_error,
                                       'source': 'auto'}, chat_id=activity_chat_id)
@@ -673,8 +928,29 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
                  duration_s=20, level='error')
         stop_event.wait(20)
         return 'retry', None
+    if react_only:
+        progress('response', 'Ответ модели получен.', text=generated, model=used_model)
+        events.publish('generation', {'state': 'done', 'source': 'auto'}, chat_id=activity_chat_id)
+        reactions = decision_gate.reactions_only(generated)
+        if stop_event.is_set():
+            return 'stopped', None
+        if not reactions:
+            progress('idle', 'Decision: только реакция, но модель не поставила ни одной - промолчу.')
+            return 'skipped', None
+        return _send_reactions(chat_id, reactions, settings, stop_event, progress, send_fn,
+                               'Поставил реакции вместо ответа.')
     if not generated or not generated.strip():
         progress('error', 'Модель вернула пустой ответ.', level='error')
+        return 'retry', None
+
+    leak_reason = thought_guard.detect_thought_leak(generated, prompt)
+    if leak_reason:
+        logging.error(f"Авто-режим (чат {chat_id}): отправка заблокирована из-за утечки рассуждений ({leak_reason}).")
+        events.publish('generation', {'state': 'error',
+                                      'message': f'Утечка рассуждений ({leak_reason}) — отправка отменена.',
+                                      'source': 'auto'}, chat_id=activity_chat_id)
+        progress('error', f'Отправка отменена: в ответе обнаружены внутренние рассуждения ({leak_reason}).',
+                 level='error')
         return 'retry', None
 
     progress('response', 'Ответ модели получен.', text=generated, model=used_model)
@@ -682,7 +958,8 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
         progress('stopped', 'Авто-режим остановлен до отправки полученного ответа.')
         return 'stopped', None
 
-    text, action = response_parser(generated) if response_parser else (generated.strip(), None)
+    text, action = (response_parser(generated, history) if response_parser
+                    else (generated.strip(), None))
     if not text and action is None:
         progress('error', 'Модель не вернула текст для отправки.', level='error')
         return 'retry', None
@@ -702,11 +979,47 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
                                chat_id=activity_chat_id)
                 return 'obsolete', None
 
+    def refresh_history():
+        fresh, fresh_error = bridge(get_history_fn(
+            chat_id, limit=limit, settings=settings, acknowledge=acknowledge))
+        return None if fresh_error else fresh
+
+    # Пока модель писала, пришли сообщения: Decision решает, не устарел ли ответ.
+    if text and decision_gate.setting(settings, 'decision_stale_check') \
+            and not system_event and not prepared_reply and state.pending_incoming():
+        fresh = refresh_history()
+        if fresh is not None and not decision_gate.still_fits(
+                settings, fresh, character_data, chat_name, text, progress):
+            events.publish('generation', {'state': 'done', 'source': 'auto'},
+                           chat_id=activity_chat_id)
+            state.force_check()
+            return 'obsolete', None
+
     if text:
         events.publish('generation', {'state': 'sending', 'source': 'auto'},
                        chat_id=activity_chat_id)
-        success, send_error = send_fn(chat_id, text, settings=settings,
-                                      progress=progress, stop_event=stop_event)
+        send_kwargs = {}
+        review = None
+        if decision_gate.setting(settings, 'decision_leak_check') \
+                or decision_gate.setting(settings, 'decision_split_check'):
+            review = SendReview(chat_id, settings, character_data, chat_name, state, progress,
+                                refresh_history)
+            send_kwargs['review'] = review
+        if decision_gate.picks_stickers(settings):
+            send_kwargs['sticker_picker'] = StickerPicker(
+                chat_id, settings, character_data or {}, chat_name, history or [])
+        send_settings = decision_gate.apply_pace(settings, plan.pace) if plan else settings
+        success, send_error = send_fn(chat_id, text, settings=send_settings,
+                                      progress=progress, stop_event=stop_event, **send_kwargs)
+        if review is not None and review.blocked:
+            logging.error(f"Авто-режим (чат {chat_id}): Decision заблокировал отправку - "
+                          f"утечка ({review.blocked}), см. {decision_gate.LEAK_LOG}.")
+            events.publish('generation', {'state': 'error',
+                                          'message': f'Утечка ({review.blocked}) — отправка отменена.',
+                                          'source': 'auto'}, chat_id=activity_chat_id)
+            progress('error', f'Отправка отменена Decision: утечка ({review.blocked}).',
+                     level='error')
+            return 'retry', None
         if not success:
             events.publish('generation', {'state': 'error', 'message': send_error,
                                           'source': 'auto'}, chat_id=activity_chat_id)
@@ -719,8 +1032,14 @@ def generate_auto_turn(chat_id, settings, character_id, character_data, state,
                 return 'forbidden', None
             progress('error', f'Отправка прервана: {send_error}', level='error')
             return 'failed', None
+    if pending_whisper:
+        whispers.clear_whisper(chat_id, expected_id=pending_whisper['id'])
     events.publish('generation', {'state': 'done', 'source': 'auto'},
                    chat_id=activity_chat_id)
+    if farewell:
+        _, away = _act_on_plan(plan, chat_id, settings, history, state, stop_event, progress,
+                               bridge, send_fn, activity_chat_id)
+        return 'sent', away
 
     # Бот отредактировал сообщение после нашего нажатия: правку авто-режим сам
     # не заметит, поэтому модель получает ещё один ход.
@@ -821,7 +1140,7 @@ FORBIDDEN_STOP_MESSAGE = ('Авто-режим остановлен: аккау�
 # перед выключением авто-режима ('leave'). Работающий авто-режим выполняет их
 # между своими обычными ходами, поэтому начатый ответ сначала дописывается.
 SPECIAL_TURN_ATTEMPTS = 3
-SPECIAL_TURN_LABELS = {'scheduled': 'отложенное сообщение', 'leave': 'прощание'}
+SPECIAL_TURN_LABELS = {'scheduled': 'отложенное сообщение', 'leave': 'прощание', 'whisper': 'сообщение по шёпоту'}
 
 
 def queue_special_turn(chat_id, kind, instruction, on_done=None):

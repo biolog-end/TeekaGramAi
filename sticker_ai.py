@@ -29,8 +29,10 @@ STICKER_AI_LOG = "logs/sticker_ai.log"
 STICKER_AI_SETTINGS_KEY = 'sticker_ai_settings'
 STICKER_AI_SETTINGS_FILE = STICKER_AI_SETTINGS_KEY   # back-compat alias
 
-# По одному запросу - не больше, иначе легко улететь в квоту 429 и в лимит контекста.
+# По одному запросу - не больше по умолчанию, иначе легко улететь в квоту 429 и в лимит контекста.
 BATCH_SIZE = 12
+MIN_BATCH_SIZE = 1
+MAX_BATCH_SIZE = 50
 DISCOVERY_TTL_SECONDS = 60 * 60
 _discovery_cache = {}
 
@@ -63,25 +65,56 @@ pack_name и pack_description можно оставить пустыми. Воз
 """.strip()
 
 
+def clamp_batch_size(value):
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return BATCH_SIZE
+    return max(MIN_BATCH_SIZE, min(MAX_BATCH_SIZE, parsed))
+
+
+def _load_raw_settings():
+    data = db.kv_get(db.shared(), 'kv_shared', STICKER_AI_SETTINGS_KEY, default={})
+    return dict(data) if isinstance(data, dict) else {}
+
+
+def get_settings():
+    data = _load_raw_settings()
+    prompt = data.get('system_prompt')
+    model = data.get('model_name')
+    return {
+        'system_prompt': prompt if isinstance(prompt, str) and prompt.strip() else DEFAULT_DESCRIBER_SYSTEM_PROMPT,
+        'model_name': model.strip() if isinstance(model, str) else '',
+        'batch_size': clamp_batch_size(data.get('batch_size')),
+    }
+
+
+def save_settings(system_prompt=None, model_name=None, batch_size=None):
+    with db.transaction(db.shared()) as conn:
+        raw = db.kv_get(conn, 'kv_shared', STICKER_AI_SETTINGS_KEY, default={})
+        data = dict(raw) if isinstance(raw, dict) else {}
+        if system_prompt is not None:
+            if not isinstance(system_prompt, str) or not system_prompt.strip():
+                raise ValueError('Системный текст описателя не может быть пустым.')
+            data['system_prompt'] = system_prompt
+        if model_name is not None:
+            data['model_name'] = str(model_name).strip()
+        if batch_size is not None:
+            data['batch_size'] = clamp_batch_size(batch_size)
+        db.kv_set(conn, 'kv_shared', STICKER_AI_SETTINGS_KEY, data)
+    return get_settings()
+
+
 def get_system_prompt():
-    data = db.kv_get(db.shared(), 'kv_shared', STICKER_AI_SETTINGS_KEY, default={}) or {}
-    value = data.get('system_prompt') if isinstance(data, dict) else None
-    return value if isinstance(value, str) and value.strip() else DEFAULT_DESCRIBER_SYSTEM_PROMPT
+    return get_settings()['system_prompt']
 
 
 def save_system_prompt(value):
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError('Системный текст описателя не может быть пустым.')
-    with db.transaction(db.shared()) as conn:
-        db.kv_set(conn, 'kv_shared', STICKER_AI_SETTINGS_KEY, {'system_prompt': value})
-    return value
+    return save_settings(system_prompt=value)['system_prompt']
 
 
 def reset_system_prompt():
-    with db.transaction(db.shared()) as conn:
-        db.kv_set(conn, 'kv_shared', STICKER_AI_SETTINGS_KEY,
-                  {'system_prompt': DEFAULT_DESCRIBER_SYSTEM_PROMPT})
-    return DEFAULT_DESCRIBER_SYSTEM_PROMPT
+    return save_settings(system_prompt=DEFAULT_DESCRIBER_SYSTEM_PROMPT)['system_prompt']
 
 
 def _log(msg):
@@ -116,6 +149,15 @@ def _pick_model(chat_model_name):
     if key_pool.is_configured('gemini'):
         return providers.default_model('gemini')
     return chat_model_name
+
+
+def resolve_model(chat_model_name, explicit_model=None):
+    """Выбирает модель описателя: явная из запроса/настроек, иначе авто от модели чата."""
+    if explicit_model is not None:
+        chosen = str(explicit_model).strip()
+        return chosen if chosen else _pick_model(chat_model_name)
+    saved = get_settings().get('model_name', '').strip()
+    return saved if saved else _pick_model(chat_model_name)
 
 
 def _pack_name(codename, data):
@@ -234,7 +276,7 @@ async def _reference_history(data, telegram_utils_module, source_messages=None, 
 
 
 async def _describe_batch(batch, model_name, telegram_utils_module, system_prompt,
-                          catalog_text, reference_history):
+                          catalog_text, reference_history, progress=None):
     """Один вызов модели: batch = список {id, access_hash, index}.
 
     Возвращает (dict id → {codename, description, pack}, refused): refused=True -
@@ -257,12 +299,17 @@ async def _describe_batch(batch, model_name, telegram_utils_module, system_promp
     # каждого батча, а Telegram за это время может отвалиться. Уводим в поток.
     loop = asyncio.get_running_loop()
     async def request(request_history):
+        call_kwargs = {
+            'model_name': model_name,
+            'system_prompt': system_prompt + "\n\n" + catalog_text,
+            'chat_history': request_history,
+            'try_all_keys_on_error': True,
+        }
+        if progress is not None:
+            call_kwargs['progress'] = progress
         return await loop.run_in_executor(
             None,
-            lambda: gemini_utils.generate_chat_reply_original(
-                model_name=model_name,
-                system_prompt=system_prompt + "\n\n" + catalog_text,
-                chat_history=request_history))
+            lambda: gemini_utils.generate_chat_reply_original(**call_kwargs))
 
     attempts = 1
     text, err = await request(history)
@@ -530,8 +577,25 @@ def _apply_descriptions(described, source_by_id=None):
     }
 
 
+def _batch_summary_items(batch):
+    items = []
+    packs = []
+    for entry in batch:
+        title = (entry.get('set_title') or entry.get('set_short_name') or '').strip()
+        if title and title not in packs:
+            packs.append(title)
+        items.append({
+            'id': str(entry['id']),
+            'emoji': entry.get('emoji', ''),
+            'set_title': title,
+        })
+    return items, packs
+
+
 async def describe_from_chat(chat_id, chat_model_name, limit=100, system_prompt=None,
-                             reference_ids=None, candidate_ids=None):
+                             reference_ids=None, candidate_ids=None, batch_size=None,
+                             explicit_model=None, batch_index=None, batch_total=None,
+                             progress=None):
     """Второй шаг UI: описывает только выбранные после поиска стикеры."""
     import telegram_utils   # локальный импорт - telegram_utils сам подтягивает store
     wanted = []
@@ -577,8 +641,20 @@ async def describe_from_chat(chat_id, chat_model_name, limit=100, system_prompt=
     if not unknown:
         return None, "Найденные стикеры больше недоступны. Выполните поиск ещё раз."
 
-    _log(f"\n=== describe_from_chat({chat_id}) - {len(unknown)} новых стикеров ===")
-    model_name = _pick_model(chat_model_name)
+    saved_settings = get_settings()
+    effective_batch_size = clamp_batch_size(
+        batch_size if batch_size is not None else saved_settings['batch_size'])
+    model_name = resolve_model(chat_model_name, explicit_model=explicit_model)
+
+    def _emit(phase, message, **details):
+        if not progress:
+            return
+        try:
+            progress(phase, message, **details)
+        except Exception:
+            logging.debug("Ошибка обработчика прогресса описания стикеров", exc_info=True)
+
+    _log(f"\n=== describe_from_chat({chat_id}) - {len(unknown)} новых стикеров (model={model_name}, batch={effective_batch_size}) ===")
     described_total = 0
     quarantined_total = 0
     requests_total = 0
@@ -587,17 +663,58 @@ async def describe_from_chat(chat_id, chat_model_name, limit=100, system_prompt=
     added_stickers = []
     added_packs = {}
     errors = []
+
+    total_local_batches = max(1, (len(unknown) + effective_batch_size - 1) // effective_batch_size)
+    display_total_batches = (batch_total if (batch_total and total_local_batches == 1)
+                             else total_local_batches)
+    display_first_batch = (batch_index if (batch_index and total_local_batches == 1) else 1)
+
+    _emit('prepare',
+          f"Готовлю эталоны и медиа для модели {model_name} (пачка {display_first_batch}/{display_total_batches})…",
+          model=model_name, batch_index=display_first_batch, batch_total=display_total_batches,
+          batch_size=effective_batch_size, batch_count=min(len(unknown), effective_batch_size))
+
     store_data, effective_reference_ids, reference_sources = await _refresh_reference_metadata(
         store_data, telegram_utils, selected_ids=reference_ids)
     source_messages.update(reference_sources)
     catalog_text = _catalog_text(store_data)
     references = await _reference_history(
         store_data, telegram_utils, source_messages, selected_ids=effective_reference_ids)
-    prompt = system_prompt if isinstance(system_prompt, str) and system_prompt.strip() else get_system_prompt()
-    for start in range(0, len(unknown), BATCH_SIZE):
-        batch = [{**entry, 'index': i + 1} for i, entry in enumerate(unknown[start:start + BATCH_SIZE])]
-        described, refused, meta = await _describe_batch(
-            batch, model_name, telegram_utils, prompt, catalog_text, references)
+    prompt = system_prompt if isinstance(system_prompt, str) and system_prompt.strip() else saved_settings['system_prompt']
+
+    for local_idx, start in enumerate(range(0, len(unknown), effective_batch_size), start=1):
+        batch = [{**entry, 'index': i + 1} for i, entry in enumerate(unknown[start:start + effective_batch_size])]
+        cur_batch = (batch_index if (batch_index and total_local_batches == 1) else local_idx)
+        items, packs = _batch_summary_items(batch)
+        batch_ctx = {
+            'model': model_name,
+            'batch_index': cur_batch,
+            'batch_total': display_total_batches,
+            'batch_size': effective_batch_size,
+            'batch_count': len(batch),
+            'reference_count': len(references),
+            'items': items,
+            'packs': packs,
+        }
+        _emit('waiting',
+              f"Ждём модель {model_name}: пачка {cur_batch}/{display_total_batches} "
+              f"({len(batch)} стик. + {len(references)} этал.)…",
+              **batch_ctx)
+
+        if progress is not None:
+            def _make_batch_progress(ctx):
+                def _on_router(phase, message, **details):
+                    active_model = details.get('model') or ctx['model']
+                    _emit('waiting', message, **{**ctx, 'model': active_model,
+                                                 'detail': message, 'subphase': phase})
+                return _on_router
+            described, refused, meta = await _describe_batch(
+                batch, model_name, telegram_utils, prompt, catalog_text, references,
+                progress=_make_batch_progress(batch_ctx))
+        else:
+            described, refused, meta = await _describe_batch(
+                batch, model_name, telegram_utils, prompt, catalog_text, references)
+
         requests_total += int(meta.get('requests', int(meta.get('requested', False))))
         attempts_total += int(meta.get('attempts', meta.get('requests',
                                                             int(meta.get('requested', False)))))
@@ -608,6 +725,9 @@ async def describe_from_chat(chat_id, chat_model_name, limit=100, system_prompt=
             ids = [entry['id'] for entry in batch]
             quarantined_total += sticker_store.quarantine(ids)
             _log(f"[quarantine] отказ модели, в карантин: {ids}")
+            _emit('batch_done',
+                  f"Пачка {cur_batch}/{display_total_batches}: модель отказала, {len(ids)} в карантин.",
+                  **batch_ctx, described_in_batch=0, quarantined_in_batch=len(ids))
             continue
         applied = _apply_descriptions(described, {int(entry['id']): entry for entry in batch})
         described_total += applied['applied']
@@ -620,10 +740,16 @@ async def describe_from_chat(chat_id, chat_model_name, limit=100, system_prompt=
                     previous['description'] = pack['description']
             else:
                 added_packs[pack['name']] = pack
+        _emit('batch_done',
+              f"Пачка {cur_batch}/{display_total_batches} готова: описано {applied['applied']} из {len(batch)}.",
+              **batch_ctx, described_in_batch=applied['applied'], quarantined_in_batch=0)
+        if local_idx < total_local_batches and applied['applied']:
+            catalog_text = _catalog_text(sticker_store.load())
 
     telegram_utils.load_sticker_db()
     return {'found': len(unknown), 'described': described_total,
             'quarantined': quarantined_total, 'model': model_name,
+            'batch_size': effective_batch_size,
             'requests': requests_total, 'attempts': attempts_total, 'media_sent': media_sent_total,
             'reference_examples': len(references), 'errors': errors,
             'added_stickers': added_stickers, 'added_packs': list(added_packs.values())}, None

@@ -27,7 +27,7 @@ DEFAULT_INCLUDE_AUDIO = True
 DEFAULT_INCLUDE_PHOTO = False
 DEFAULT_INCLUDE_VIDEO = False
 DEFAULT_STICKERS_MODE = 'packs'  # packs | all
-DEFAULT_MODEL = 'gemini-3.6-flash'
+DEFAULT_MODEL = ai_router.default_model('gemini')
 
 GENERATE_TIMEOUT_S = 600
 

@@ -55,6 +55,8 @@ VALID_REACTIONS = [
     '👍', '❤️', '🔥', '🎉', '🤩', '😱', '😁', '😢', '🤔', '👎', '💩', '👌', '😈',
     '😨', '🕊', '🤬', '🤡', '😐', '🤝', '💯', '🥰', '🤮', '🦄', '😎', '💘', '👾',
 ]
+# Замена реакции, которой нет в списке или в разрешённых реакциях чата.
+NEUTRAL_REACTION = '👍'
 from datetime import datetime
 import logging
 # Только через атрибут модуля: load_sticker_db() перепривязывает STICKER_DB на лету,
@@ -122,18 +124,20 @@ def split_message_by_limit(text: str, limit: int) -> list[str]:
 
     return chunks
 
-def replace_standalone_sticker_names(text: str) -> str:
+def replace_standalone_sticker_names(text: str, skip_packs: bool = False) -> str:
     """
     Находит "одинокие" кодовые имена стикеров в тексте и оборачивает их в команду sticker().
     Эта версия избегает ошибки "look-behind requires fixed-width pattern", разделяя
     текст на части и обрабатывая только те, что не являются командами sticker().
+    skip_packs - не трогать имена наборов: обычное слово «cats» стало бы просьбой прислать стикер.
     """
     if not text or not re.search(r'[a-zA-Z]{3,}', text):
         return text
 
     # raw_* - стикеры на карантине без имени, их модель не должна «угадывать».
     sticker_codenames = sorted(
-        (c for c in telegram_utils.STICKER_DB.keys() if not c.startswith('raw_')),
+        (c for c, record in telegram_utils.STICKER_DB.items() if not c.startswith('raw_')
+         and (record.get('stickers') or not skip_packs)),
         key=len, reverse=True)
     if not sticker_codenames:
         return text

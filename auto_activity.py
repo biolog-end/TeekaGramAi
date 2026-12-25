@@ -33,8 +33,11 @@ def reset(chat_id):
         _state(chat_id)
 
 
-def record(chat_id, phase, message, duration_s=None, text=None, level='info', **details):
-    """Зафиксировать операцию; дедлайн - время настоящей, уже выбранной задержки."""
+def record(chat_id, phase, message, duration_s=None, text=None, level='info', background=False, **details):
+    """Зафиксировать операцию; дедлайн - время настоящей, уже выбранной задержки.
+
+    background - строка из фонового потока: текущую операцию чата не заменяет.
+    """
     global _sequence
     with _lock:
         now = time.time()
@@ -53,13 +56,14 @@ def record(chat_id, phase, message, duration_s=None, text=None, level='info', **
             entry['ends_at'] = now + entry['duration_s']
         if text is not None and phase != 'response':
             entry['text'] = str(text)
-        payload = {'entry': entry, 'current': entry, 'server_now': now,
+        current = state['current'] if background and state['current'] else entry
+        payload = {'entry': entry, 'current': current, 'server_now': now,
                    'run_id': state['run_id'], 'instance_id': _instance_id}
         if phase == 'response':
             state['response'] = {'text': str(text or ''), 'model': details.get('model'), 'at': now, 'id': entry['id']}
             payload['response'] = state['response']
         state['entries'].append(entry)
-        state['current'] = entry
+        state['current'] = current
         # Порядок событий совпадает с номерами даже при публикации из двух потоков.
         events.publish('auto_activity', payload, chat_id=chat_id)
 
@@ -73,6 +77,11 @@ def snapshot(chat_id):
                 'response': state['response'] if state else None,
                 'run_id': state['run_id'] if state else None,
                 'instance_id': _instance_id, 'server_now': time.time()}
+
+
+def in_background(progress):
+    """Тот же журнал, но строки не выдают себя за текущую операцию чата."""
+    return lambda phase, message, **details: progress(phase, message, background=True, **details)
 
 
 def emit(progress, phase, message, **details):

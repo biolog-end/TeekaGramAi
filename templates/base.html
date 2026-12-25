@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no, interactive-widget=resizes-content">
     <title>{% block title %}TeekaGramAi{% endblock %}</title>
     {% if instance_number <= 3 %}
     <link rel="icon" href="{{ url_for('static', filename='favicons/favicon' + instance_number|string + '.ico') }}" type="image/x-icon">
@@ -28,26 +28,33 @@
         })();
     </script>
 </head>
-<body>
+<body class="page-{{ request.endpoint }}">
     <header class="topbar">
         <a class="topbar-brand" href="{{ url_for('index') }}" title="К списку чатов">
+            {% if request.endpoint != 'index' %}<span class="topbar-back" aria-hidden="true">‹</span>{% endif %}
             <span class="logo">T</span>
-            <span>TeekaGramAi</span>
+            <span class="topbar-brand-name">TeekaGramAi</span>
             <span class="instance-label">{{ instance_name }}</span>
         </a>
         {% block topbar %}{% endblock %}
         <div class="topbar-actions">
-            {% if is_managed_instance %}
-            <a class="btn" href="{{ instance_manager_url }}" target="_blank" rel="noopener" data-guide="instances">Инстансы</a>
-            {% else %}
-            <button type="button" class="btn" id="instances-open" data-guide="instances">Инстансы</button>
-            {% endif %}
             {% block topbar_actions %}{% endblock %}
-            {% if request.endpoint in ('index', 'chat_page') %}
-            <button type="button" class="btn" id="guide-open" title="Подсказки: что где и зачем">Гайд</button>
-            {% endif %}
-            <button type="button" class="btn btn-icon" id="theme-toggle"
-                    title="Переключить тему" aria-label="Переключить тему">◐</button>
+            {# На телефоне этот блок сворачивается в меню под кнопкой «⋯». #}
+            <div class="topbar-more" id="topbar-more">
+                {% block topbar_more %}{% endblock %}
+                {% if is_managed_instance %}
+                <a class="btn" href="{{ instance_manager_url }}" target="_blank" rel="noopener" data-guide="instances">Инстансы</a>
+                {% else %}
+                <button type="button" class="btn" id="instances-open" data-guide="instances">Инстансы</button>
+                {% endif %}
+                {% if request.endpoint in ('index', 'chat_page') %}
+                <button type="button" class="btn" id="guide-open" title="Подсказки: что где и зачем">Гайд</button>
+                {% endif %}
+                <button type="button" class="btn btn-icon" id="theme-toggle"
+                        title="Переключить тему" aria-label="Переключить тему">◐<span class="topbar-more-label">Сменить тему</span></button>
+            </div>
+            <button type="button" class="btn btn-icon topbar-more-toggle" id="topbar-more-toggle"
+                    aria-label="Ещё" aria-expanded="false" aria-controls="topbar-more">⋯</button>
         </div>
     </header>
 

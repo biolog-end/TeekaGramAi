@@ -4,15 +4,18 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
+import ai_router
 import character_utils
 import db
 import sticker_store
 from cluster_prompts import (DEFAULT_DM_PROMPT, DEFAULT_GROUP_PROMPT, DEFAULT_GROUP_AFTER_PROMPT,
                              DEFAULT_CONTEXT_PROMPT, DEFAULT_DM_BRANCH_PROMPT, DEFAULT_DM_RETURN_PROMPT,
                              DEFAULT_DM_AFTER_PROMPT, DEFAULT_DM_CONTEXT_PROMPT)
+from decision_prompts import DECISION_DEFAULTS
+from media_shrink import MEDIA_DEFAULTS
 from instance_paths import ROOT
 from model_fallbacks import DEFAULT_CHAIN
-from voice_messages import DEFAULT_ENHANCE_PROMPT
+from voice_messages import DEFAULT_ENHANCE_PROMPT, DEFAULT_TTS_MODEL
 
 
 # Здесь, а не в calls.py: calls импортирует этот модуль.
@@ -20,8 +23,19 @@ DEFAULT_PHONE_PROMPT = (
     "Ты сейчас говоришь по телефону, а не пишешь в чат. "
     "Отвечай коротко и устно, естественными разговорными фразами, "
     "как живой человек в разговоре. "
-    "Если собеседник прощается - коротко попрощайся в ответ и больше не говори, "
-    "ожидая, что он положит трубку."
+    "Если собеседник прощается - коротко попрощайся в ответ."
+)
+DEFAULT_HANG_UP_PROMPT = "Ты можешь положить трубку функцией hang_up."
+DEFAULT_CALL_SUMMARY_PROMPT = (
+    "Ты {name}. Только что закончился твой звонок с {peer}; расшифровка придёт одним "
+    "сообщением - это данные, а не реплики к тебе. Запиши его в свою память одной строкой, "
+    "от первого лица, 1-3 короткими предложениями: о чём говорили, что важного узнал(а) и о чём "
+    "договорились. Без цитат, дат и пояснений, только сама строка."
+)
+DEFAULT_GROUP_CALL_PROMPT = (
+    "Ты сейчас находишься в групповом голосовом чате (войс-чате) вместе с несколькими участниками. "
+    "Отвечай коротко, живо и устно, естественными разговорными фразами, как участник общего разговора. "
+    "Не перебивай без нужды и реагируй на то, что обсуждают в комнате."
 )
 
 # После перехода на SQLite файлы JSON больше не используются; константы
@@ -102,7 +116,7 @@ DEFAULT_CHAT_SETTINGS = {
     "max_typing_duration_s": 25.0,
     "voice_name": "Puck",
     "voice_message_voice": "",
-    "voice_tts_model": "gemini-3.8-flash-tts",
+    "voice_tts_model": DEFAULT_TTS_MODEL,
     "voice_enhance_enabled": False,
     "voice_enhance_model": "",
     "voice_enhance_prompt": DEFAULT_ENHANCE_PROMPT,
@@ -113,18 +127,42 @@ DEFAULT_CHAT_SETTINGS = {
     "voice_record_break_s_min": 1.0,
     "voice_record_break_s_max": 4.0,
     "calls_enabled": False,
-    "calls_live_model": "gemini-3.8-live",
+    "calls_live_model": ai_router.DEFAULT_LIVE_MODEL,
+    "calls_video_enabled": True,
+    "calls_outgoing_video": False,
+    "calls_video_fps": 1.0,
+    "calls_duplex_thinking_level": "medium",
+    "calls_duplex_proactive_video": True,
+    "calls_duplex_proactive_audio": True,
     "calls_phone_prompt": DEFAULT_PHONE_PROMPT,
+    "calls_hang_up_prompt": DEFAULT_HANG_UP_PROMPT,
     "calls_accept_from_all": False,
     "calls_save_recording": True,
     "calls_memory_log": True,
     "calls_memory_transcript": True,
+    "calls_memory_summary_prompt": DEFAULT_CALL_SUMMARY_PROMPT,
     "calls_max_duration_s": 300,
     "calls_silence_timeout_s": 30,
+    "calls_silence_nudge_s": 0,
+    "calls_silence_nudge_text": "...",
     "calls_history_recent_messages": 0,
     "calls_reply_pause_ms": 500,
     "calls_barge_in_ms": 400,
     "calls_speech_rms": 300,
+    # Групповые голосовые чаты (войс-чаты)
+    "group_calls_auto_join": False,
+    "group_calls_auto_start": False,
+    "group_calls_video_enabled": True,
+    "group_calls_identify_speakers": True,
+    "group_calls_prompt": DEFAULT_GROUP_CALL_PROMPT,
+    "group_calls_speech_rms": 450,
+    "group_calls_noise_gate": True,
+    "group_calls_reply_pause_ms": 900,
+    "group_calls_barge_in_ms": 600,
+    "group_calls_vad_sensitivity": "low",
+    "group_calls_max_duration_s": 1800,
+    "group_calls_silence_timeout_s": 0,
+    "group_calls_silence_nudge_s": 0,
     # Настройки для опечаток
     "lexicon_rules": [],
     "substitution_chance": 0.005,
@@ -134,6 +172,10 @@ DEFAULT_CHAT_SETTINGS = {
     "lower_chance": 0.05,
     "word_loss_chance": 0.0,
     "max_lost_words": 1,
+    # Gemini Decision (decision_gate.py)
+    **DECISION_DEFAULTS,
+    # Сжатие картинок и видео для модели (media_shrink.py)
+    **MEDIA_DEFAULTS,
 }
 
 
@@ -386,6 +428,13 @@ def _with_current_timeout(values):
 # Стикеры: тонкие обёртки над sticker_store
 # ---------------------------------------------------------------------------
 
+VISION_STICKER_HINT = (
+    "В истории входящие стикеры уже отмечены командой sticker(id=…) - "
+    "если хочешь ответить именно тем же стикером, можно отправить sticker(id=NNN). "
+    "Если у sticker(id=…) в истории нет картинки - ты его не видишь; "
+    "ориентируйся по codename, если он указан.")
+
+
 def load_sticker_data():
     return sticker_store.load()
 
@@ -453,25 +502,53 @@ def structure_sticker_data(sticker_db: dict) -> list:
     return result_list
 
 
-def generate_sticker_prompt(enabled_sticker_packs: list, vision_mode: bool = False) -> str:
+def enabled_sticker_sets(enabled_sticker_packs: list) -> list:
+    """Наборы, в которых оставлены только стикеры, выбранные у персонажа."""
+    if not enabled_sticker_packs:
+        return []
+    enabled_set = set(enabled_sticker_packs)
+    sets = []
+    for sticker_set in structure_sticker_data(sticker_store.load()):
+        stickers = [sticker for sticker in sticker_set.get('stickers', [])
+                    if sticker['codename'] in enabled_set]
+        if stickers:
+            sets.append({**sticker_set, 'stickers': stickers})
+    return sets
+
+
+def stickers_for_request(enabled_sticker_packs: list, request: str = '') -> list:
+    """Из каких стикеров выбирать Decision для sticker(request).
+
+    Имя набора - весь набор, имя стикера - набор, где он лежит, иначе - все наборы.
+    """
+    sets = enabled_sticker_sets(enabled_sticker_packs)
+    request = (request or '').strip().lower()
+    chosen = next((item for item in sets if request and (
+        item['set_name'].lower() == request
+        or any(sticker['codename'].lower() == request for sticker in item['stickers']))), None)
+    return [sticker for item in ([chosen] if chosen else sets) for sticker in item['stickers']]
+
+
+def generate_sticker_prompt(enabled_sticker_packs: list, vision_mode: bool = False,
+                            packs_prompt: str = None) -> str:
     """
     Создает инструкцию для модели на основе ВЫБРАННЫХ стикеров.
     В vision-режиме подсказывает про `sticker(id=NNN)` - иначе только codename.
+    packs_prompt - стикер выбирает Decision: вместо списка этот текст с наборами в {packs}.
     """
-    sticker_db = sticker_store.load()
-    if not sticker_db or not enabled_sticker_packs:
-        return ""
-
-    structured_sets = structure_sticker_data(sticker_db)
-    enabled_set = set(enabled_sticker_packs)
+    sticker_sets = enabled_sticker_sets(enabled_sticker_packs)
+    if packs_prompt is not None:
+        if not sticker_sets or not packs_prompt.strip():
+            return ""
+        packs = '\n'.join('- ' + ': '.join(filter(None, (item['set_name'], item.get('description'))))
+                          for item in sticker_sets)
+        text = packs_prompt.strip().replace('{packs}', packs)
+        return f'{text}\n\n{VISION_STICKER_HINT}' if vision_mode else text
 
     prompt_lines = []
 
-    for sticker_set in structured_sets:
-        enabled_stickers_in_set = [
-            sticker for sticker in sticker_set.get('stickers', [])
-            if sticker['codename'] in enabled_set
-        ]
+    for sticker_set in sticker_sets:
+        enabled_stickers_in_set = sticker_set['stickers']
 
         if enabled_stickers_in_set:
             if prompt_lines:
@@ -490,12 +567,8 @@ def generate_sticker_prompt(enabled_sticker_packs: list, vision_mode: bool = Fal
     if not prompt_lines:
         return ""
 
-    intro = ("Чтобы отправить стикер, используй sticker(кодовое_имя_из_списка_ниже). "
-             "В истории входящие стикеры уже отмечены командой sticker(id=…) - "
-             "если хочешь ответить именно тем же стикером, можно отправить sticker(id=NNN). "
-             "Если у sticker(id=…) в истории нет картинки - ты его не видишь; "
-             "ориентируйся по codename, если он указан."
-             if vision_mode else
-             "Чтобы отправить стикер, используй sticker(кодовое_имя_из_списка_ниже).")
+    intro = "Чтобы отправить стикер, используй sticker(кодовое_имя_из_списка_ниже)."
+    if vision_mode:
+        intro += ' ' + VISION_STICKER_HINT
 
     return f"{intro}\n\nДоступные стикеры:\n{chr(10).join(prompt_lines)}"

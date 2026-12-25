@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import datetime
 
 import db
+from decision_prompts import DEFAULT_MEMORY_WRITE_PROMPT
 from gemini_utils import generate_chat_reply_original
 import openai_models
 import providers
@@ -184,6 +185,7 @@ def update_character(character_id, mutator):
 
 def create_new_character(name="Новый персонаж"):
     """Создает нового персонажа с дефолтными настройками и возвращает его ID."""
+    import memory_compress
     characters = load_characters()
     new_id = str(uuid.uuid4())
     
@@ -200,6 +202,12 @@ def create_new_character(name="Новый персонаж"):
         "keyboard_prompt": DEFAULT_KEYBOARD_PROMPT,
         "bot_commands_prompt": DEFAULT_BOT_COMMANDS_PROMPT,
         "memory_update_prompt": DEFAULT_MEMORY_UPDATE_PROMPT,
+        "memory_write_decision": False,
+        "memory_write_decision_prompt": DEFAULT_MEMORY_WRITE_PROMPT,
+        "memory_compress_every": 0,
+        "memory_compress_prompt": memory_compress.DEFAULT_COMPRESS_PROMPT,
+        "memory_compress_decision": False,
+        "memory_compress_decision_prompt": memory_compress.DEFAULT_DECISION_PROMPT,
         "memory_model_name": "",
         "memory_model_chain": [],
         "enabled_sticker_packs": [],
@@ -245,6 +253,22 @@ def publish_memory(character_id, memory_prompt):
     events.publish('character_memory', {'character_id': character_id, 'memory_prompt': memory_prompt})
 
 
+def count_memory_addition(record):
+    """Внутри мутатора записи персонажа: ещё одно автоматическое пополнение памяти."""
+    try:
+        record['memory_additions'] = int(record.get('memory_additions') or 0) + 1
+    except (TypeError, ValueError):
+        record['memory_additions'] = 1
+
+
+def memory_added(character_id, record):
+    """Пополнение сохранено (record - запись персонажа после него): обновить открытые
+    страницы и проверить, не пора ли сжать память."""
+    publish_memory(character_id, record.get('memory_prompt', '') or '')
+    import memory_compress
+    memory_compress.after_addition(character_id, record)
+
+
 def ensure_peer_commands():
     """Один раз дописывает строки про ban_him() и write_person() каждому персонажу.
 
@@ -284,11 +308,12 @@ def ensure_voice_command():
 
 def ensure_command_prompts():
     """Один раз заполняет старым персонажам «Команды лички», «Инлайн-кнопки»,
-    «Клавиатуру бота» и «Команды бота» текстом по умолчанию.
+    «Клавиатуру бота», «Команды бота» и промпты записи и сжатия памяти текстом по умолчанию.
 
     Строку про ban_him() при этом убирает из «Системных команд»; изменённую
     пользователем строку не трогает. Пустое поле дальше значит «без этого промпта».
     """
+    import memory_compress
     characters = load_characters()
     changed = False
     for character in characters.values():
@@ -306,7 +331,11 @@ def ensure_command_prompts():
             changed = True
         for key, default in (('buttons_prompt', DEFAULT_BUTTONS_PROMPT),
                              ('keyboard_prompt', DEFAULT_KEYBOARD_PROMPT),
-                             ('bot_commands_prompt', DEFAULT_BOT_COMMANDS_PROMPT)):
+                             ('bot_commands_prompt', DEFAULT_BOT_COMMANDS_PROMPT),
+                             ('memory_write_decision_prompt', DEFAULT_MEMORY_WRITE_PROMPT),
+                             ('memory_compress_prompt', memory_compress.DEFAULT_COMPRESS_PROMPT),
+                             ('memory_compress_decision_prompt',
+                              memory_compress.DEFAULT_DECISION_PROMPT)):
             if key not in character:
                 character[key] = default
                 changed = True
@@ -426,11 +455,13 @@ def update_character_memory(character_id: str, chat_name: str, is_group: bool, c
         if character_id not in characters:
             return None, 'Персонаж больше не существует.'
         current = characters[character_id].get('memory_prompt', '') or ''
-        if replace_entry and replace_entry in current:
+        replaced = bool(replace_entry and replace_entry in current)
+        if replaced:
             position = current.rfind(replace_entry)
             current = current[:position] + formatted_entry + current[position + len(replace_entry):]
         else:
             current += formatted_entry
+            count_memory_addition(characters[character_id])
         characters[character_id]['memory_prompt'] = current
         if not save_characters(characters):
             logging.error("Не удалось сохранить обновленную память персонажа.")
@@ -438,19 +469,24 @@ def update_character_memory(character_id: str, chat_name: str, is_group: bool, c
     if saved_entry is not None:
         saved_entry.append(formatted_entry)
     logging.info(f"Память персонажа {character_id} успешно обновлена.")
-    publish_memory(character_id, current)
+    if replaced:
+        publish_memory(character_id, current)
+    else:
+        memory_added(character_id, characters[character_id])
     return current, None
 
 def get_full_prompt_for_character(character_id: str, chat_name: str = None, is_group: bool = False,
                                   chat_context_prompt: str = None, stickers_as_images: bool = False,
                                   reply_include_quote: bool = False, reply_include_name: bool = False,
                                   inline_buttons: bool = False, bot_keyboard: str = '',
-                                  bot_commands: str = ''):
+                                  bot_commands: str = '', whisper: str = '',
+                                  sticker_packs_prompt: str = None):
     """
     Собирает итоговый системный промпт для персонажа из всех его частей,
     добавляя контекстную информацию о текущем чате, времени и специфичный контекст чата.
     stickers_as_images - чат в vision-режиме: подсказать модели про sticker(id=…).
     inline_buttons - в истории есть сообщение с кнопками: добавить промпт про press().
+    sticker_packs_prompt - стикеры выбирает Decision: промпт с наборами вместо списка стикеров.
     bot_keyboard / bot_commands - кнопки клавиатуры и команды бота для {buttons} / {commands}.
     """
     character_data = get_character(character_id)
@@ -484,7 +520,8 @@ def get_full_prompt_for_character(character_id: str, chat_name: str = None, is_g
     if enabled_packs:
         try:
             from settings_manager import generate_sticker_prompt
-            sticker_text = generate_sticker_prompt(enabled_packs, vision_mode=stickers_as_images)
+            sticker_text = generate_sticker_prompt(enabled_packs, vision_mode=stickers_as_images,
+                                                   packs_prompt=sticker_packs_prompt)
             if sticker_text and sticker_text.strip():
                 sticker_section = f"\n\n### Доступные тебе стикеры:\n{sticker_text.strip()}"
         except Exception as e:
@@ -521,9 +558,16 @@ def get_full_prompt_for_character(character_id: str, chat_name: str = None, is_g
             'Метка (ты) внутри имени означает сообщение твоего персонажа; остальные имена - другие участники. '
             'Смотри на автора исходного сообщения, чтобы понимать, кому отвечает собеседник.\n')
 
+    whisper_section = ''
+    if whisper and str(whisper).strip():
+        whisper_section = (
+            f"### Что я хочу сейчас сделать:\n"
+            f"{str(whisper).strip()}\n\n"
+        )
+
     # Порядок - под prefix-кэш провайдеров: стабильное впереди (личность, команды,
     # стикеры, картинки), контекст чата и память (растёт только в конец) - после,
-    # дата и время - самым последним, иначе они каждую минуту ломали бы весь кэш.
+    # шёпот и дата/время - самым последним, иначе они каждую минуту ломали бы весь кэш.
     full_prompt = (
         f"### Твоя личность и роль:\n"
         f"{character_data.get('personality_prompt', '')}\n\n"
@@ -539,6 +583,7 @@ def get_full_prompt_for_character(character_id: str, chat_name: str = None, is_g
         f"{chat_context_section}\n"
         f"### Твоя память (давние и недавние события):\n"
         f"{character_data.get('memory_prompt', '')}\n\n"
+        f"{whisper_section}"
         f"### Сейчас:\n"
         f"{context_prefix}"
     )

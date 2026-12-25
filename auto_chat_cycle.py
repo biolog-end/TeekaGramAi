@@ -1,6 +1,7 @@
 """Единый цикл проверки чата для обычного и кластерного авто-режима."""
 
 from dataclasses import dataclass, field
+import math
 import threading
 import time as _time
 
@@ -10,6 +11,8 @@ from text_utils import parse_time_from_message
 
 _registry_lock = threading.Lock()
 _registered_states = {}
+# Пока персонаж «вышел», проверка просыпается не реже этого, чтобы увидеть конец ухода.
+AWAY_RECHECK_S = 600.0
 
 
 def register_chat(chat_id, state):
@@ -53,7 +56,13 @@ class AutoChatState:
     memory_snapshot: list | None = None
     # После ошибки всей цепочки памяти следующая попытка не раньше этого времени (monotonic).
     memory_retry_at: float = 0.0
+    # Запись воспоминания в фоновом потоке: {'done': Event, 'snapshot', 'error'}.
+    memory_job: dict | None = None
     turn_in_progress: bool = False
+    # Decision увёл персонажа из чата: до этого момента (monotonic) чат не читается.
+    away_until: float = 0.0
+    # Подпись паузы в журнале; пусто - «персонаж вышел».
+    away_note: str = ''
     incoming_serial: int = 0
     pending_incoming_serial: int = 0
     pending_incoming_marker: object = None
@@ -125,7 +134,8 @@ class AutoChatState:
 
 
 # Исходы generate_auto_turn, после которых входящее считается обработанным.
-SEND_ATTEMPTED = ('sent', 'failed', 'forbidden')
+# skipped - Decision решил не отвечать (промолчать, уйти).
+SEND_ATTEMPTED = ('sent', 'failed', 'forbidden', 'skipped')
 
 
 @dataclass(frozen=True)
@@ -176,6 +186,21 @@ def check_auto_chat(chat_id, settings, state, stop_event, progress, bridge,
     """
     interval = max(0.5, float(settings.get(
         'auto_mode_check_interval', DEFAULT_CHAT_SETTINGS['auto_mode_check_interval'])))
+
+    away_s = state.away_until - now_fn()
+    if away_s > 0:
+        # Персонаж вышел: чат не читается, входящие только будят ожидание.
+        if block_until_due:
+            details = {'duration_s': away_s} if math.isfinite(away_s) else {}
+            progress('away', state.away_note or 'Персонаж вышел из этого чата и пока его не читает.',
+                     **details)
+            state.wake_event.clear()
+            wait_s = min(away_s, AWAY_RECHECK_S)
+            if isinstance(stop_event, threading.Event):
+                state.wake_event.wait(wait_s)
+            else:
+                stop_event.wait(wait_s)
+        return None, None
 
     slot, error = bridge(wait_for_chat_send_slot(
         chat_id, stop_event=stop_event, progress=progress,

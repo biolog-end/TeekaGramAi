@@ -21,9 +21,10 @@ from unittest.mock import AsyncMock, patch
 import character_utils
 import cluster_chatting as cluster
 import settings_manager
+from tools._db_helper import DbTempMixin
 
 
-class ClusterProtocolTests(unittest.TestCase):
+class ClusterProtocolTests(DbTempMixin, unittest.TestCase):
     def test_commands_are_removed_even_when_glued_to_message(self):
         self.assertEqual(cluster.extract_commands('Пока!exit()'), ('Пока!', ('exit', None)))
         self.assertEqual(cluster.extract_commands('Ухожу ignore(-1) сейчас'),
@@ -34,7 +35,7 @@ class ClusterProtocolTests(unittest.TestCase):
 
     def test_write_person_is_parsed_by_controller_and_ban_is_left_for_sending(self):
         self.assertEqual(cluster.parse_root_reply('щас write_person(@ivan) напишу ban_him()'),
-                         ('щас  напишу ban_him()', ('write', ['@ivan'])))
+                         ('щас', ('write', ['@ivan'], ['напишу'])))
         self.assertEqual(cluster.parse_root_reply('просто текст'), ('просто текст', None))
         self.assertEqual(cluster.parse_branch_reply('пока write_person(@root)'),
                          ('пока', ('write', ['@root'])))
@@ -188,7 +189,7 @@ class ClusterProtocolTests(unittest.TestCase):
                 lambda chat_id, text, **kwargs: (sent.append((chat_id, text)) or True, None),
                 get_formatted_history, get_chat_info, wait_for_chat_send_slot, bridge,
                 decision=cluster.AutoChatDecision('incoming', 1))
-        self.assertEqual((outcome, action), ('sent', ('write', ['@ivan'])))
+        self.assertEqual((outcome, action), ('sent', ('write', ['@ivan'], [''])))
         self.assertEqual(sent, [(-100, 'напишу ему')])
         self.assertEqual(prompts[0], 'BASE')
 
@@ -462,7 +463,10 @@ class ClusterProtocolTests(unittest.TestCase):
                 -200, {'cluster_chatting_enabled': False}))
 
 
-class ClusterMemoryTests(unittest.TestCase):
+from tools._db_helper import DbTempMixin
+
+
+class ClusterMemoryTests(DbTempMixin, unittest.TestCase):
     def test_no_commitment_leaves_without_history_or_memory_attempt(self):
         sessions = cluster.SessionQueue()
         sessions.add(11, time.monotonic())
@@ -483,32 +487,27 @@ class ClusterMemoryTests(unittest.TestCase):
         self.assertIn('память отключена', progress[-1][1])
 
     def test_replaces_only_while_previous_anchor_is_visible(self):
-        with tempfile.TemporaryDirectory() as folder:
-            characters_path = str(Path(folder) / 'characters.json')
-            state_path = str(Path(folder) / 'cluster_memory.json')
-            with patch.object(character_utils, 'CHARACTERS_FILE', characters_path), \
-                 patch.object(cluster, 'MEMORY_STATE_FILE', state_path), \
-                 patch.object(character_utils, 'generate_chat_reply_original',
-                              side_effect=[('первое', None), ('обновлено', None), ('новый период', None)]):
-                character_utils.save_characters({'c': {'memory_prompt': 'Начало',
-                    'personality_prompt': 'тест', 'memory_update_prompt': character_utils.DEFAULT_MEMORY_UPDATE_PROMPT,
-                    'memory_model_name': 'gemini-test'}})
-                def history(ids):
-                    return [{'role': 'user', 'message_id': i,
-                             'parts': [{'text': f'Сообщение {i}'}]} for i in ids]
-                progress = lambda *args, **kwargs: None
-                self.assertTrue(cluster._save_dm_memory('c', -100, 11, 'Друг', history([1, 2]),
-                                                         'gemini-test', {}, progress))
-                self.assertTrue(cluster._save_dm_memory('c', -100, 11, 'Друг', history([1, 2, 3]),
-                                                         'gemini-test', {}, progress))
-                memory = character_utils.get_character('c')['memory_prompt']
-                self.assertNotIn('первое', memory)
-                self.assertEqual(memory.count('обновлено'), 1)
-                self.assertTrue(cluster._save_dm_memory('c', -100, 11, 'Друг', history([4, 5]),
-                                                         'gemini-test', {}, progress))
-                memory = character_utils.get_character('c')['memory_prompt']
-                self.assertIn('обновлено', memory)
-                self.assertIn('новый период', memory)
+        with patch.object(character_utils, 'generate_chat_reply_original',
+                          side_effect=[('первое', None), ('обновлено', None), ('новый период', None)]):
+            character_utils.save_characters({'c': {'memory_prompt': 'Начало',
+                'personality_prompt': 'тест', 'memory_update_prompt': character_utils.DEFAULT_MEMORY_UPDATE_PROMPT,
+                'memory_model_name': 'gemini-test'}})
+            def history(ids):
+                return [{'role': 'user', 'message_id': i,
+                         'parts': [{'text': f'Сообщение {i}'}]} for i in ids]
+            progress = lambda *args, **kwargs: None
+            self.assertTrue(cluster._save_dm_memory('c', -100, 11, 'Друг', history([1, 2]),
+                                                     'gemini-test', {}, progress))
+            self.assertTrue(cluster._save_dm_memory('c', -100, 11, 'Друг', history([1, 2, 3]),
+                                                     'gemini-test', {}, progress))
+            memory = character_utils.get_character('c')['memory_prompt']
+            self.assertNotIn('первое', memory)
+            self.assertEqual(memory.count('обновлено'), 1)
+            self.assertTrue(cluster._save_dm_memory('c', -100, 11, 'Друг', history([4, 5]),
+                                                     'gemini-test', {}, progress))
+            memory = character_utils.get_character('c')['memory_prompt']
+            self.assertIn('обновлено', memory)
+            self.assertIn('новый период', memory)
 
 
 if __name__ == '__main__':

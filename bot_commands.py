@@ -76,6 +76,19 @@ async def block_peer(chat_id):
         return False, str(exc)
 
 
+async def dm_is_empty(chat_id):
+    """В личке ещё нет ни одного сообщения. Возвращает (bool, error_message)."""
+    import telegram_utils
+    client = telegram_utils.client
+    if not client or not client.is_connected():
+        return None, 'Клиент Telegram не подключен.'
+    try:
+        return not await client.get_messages(chat_id, limit=1), None
+    except Exception as exc:
+        logging.warning('Не удалось проверить переписку с %s: %s', chat_id, exc)
+        return None, str(exc)
+
+
 async def resolve_write_target(target, source_chat_id):
     """Находит chat_id ЛС для `write_person(target)`.
 
@@ -127,11 +140,12 @@ def log_ban_to_memory(character_id, peer_name):
 
     def mutate(character):
         character['memory_prompt'] = (character.get('memory_prompt', '') or '').rstrip() + line
+        character_utils.count_memory_addition(character)
         return True
 
     saved_memory = character_utils.update_character(character_id, mutate)
     if saved_memory is not None:
-        character_utils.publish_memory(character_id, saved_memory.get('memory_prompt', ''))
+        character_utils.memory_added(character_id, saved_memory)
 
 
 def stop_auto_mode_for(chat_id):

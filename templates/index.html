@@ -9,12 +9,14 @@
 </div>
 {% endblock %}
 
-{% block topbar_actions %}
+{% block topbar_more %}
 <button type="button" class="btn btn-sm" id="open-keys">Ключи API</button>
 {% endblock %}
 
 {% block content %}
 {% from '_avatar.html' import avatar %}
+
+<div id="active-calls-box" hidden style="margin-bottom:12px;"></div>
 
 <div class="card">
     <div class="card-head">
@@ -115,6 +117,50 @@ document.addEventListener('DOMContentLoaded', function () {
     enabled.addEventListener('change', syncDays);
     slider.addEventListener('input', function () { valueOut.textContent = this.value; });
     syncDays();
+
+    // Активные звонки и групповые войс-чаты с быстрой кнопкой выхода.
+    var activeCallsBox = document.getElementById('active-calls-box');
+    var chatUrlTpl = {{ url_for('chat_page', chat_id=987654321)|tojson }};
+    var discardUrlTpl = {{ url_for('calls_discard', chat_id=987654321)|tojson }};
+    async function refreshActiveCalls() {
+        if (!activeCallsBox || document.hidden) return;
+        try {
+            var data = await App.get("{{ url_for('calls_active') }}");
+            var list = (data && data.calls) || [];
+            if (!list.length) { activeCallsBox.hidden = true; activeCallsBox.replaceChildren(); return; }
+            activeCallsBox.hidden = false;
+            activeCallsBox.replaceChildren();
+            list.forEach(function (item) {
+                var row = document.createElement('div');
+                row.className = 'call-banner';
+                row.style.borderRadius = 'var(--radius, 10px)';
+                row.style.marginBottom = '6px';
+                var dot = document.createElement('span'); dot.className = 'call-banner-dot';
+                var label = document.createElement('span'); label.className = 'call-banner-label';
+                label.textContent = item.is_group ? 'В войс-чате' : 'Идёт звонок';
+                var link = document.createElement('a');
+                link.className = 'call-banner-info';
+                link.href = chatUrlTpl.replace('987654321', String(item.chat_id));
+                link.textContent = (item.peer_name || ('ID ' + item.chat_id)) + (item.voice ? ' · голос ' + item.voice : '');
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'btn btn-sm btn-danger';
+                btn.textContent = item.is_group ? 'Выйти из войса' : 'Отбой';
+                btn.addEventListener('click', async function () {
+                    btn.disabled = true;
+                    try {
+                        await App.post(discardUrlTpl.replace('987654321', String(item.chat_id)), {});
+                    } finally {
+                        refreshActiveCalls();
+                    }
+                });
+                row.append(dot, label, link, btn);
+                activeCallsBox.appendChild(row);
+            });
+        } catch (e) {}
+    }
+    refreshActiveCalls();
+    setInterval(refreshActiveCalls, 5000);
 
     document.getElementById('global-settings-form').addEventListener('submit', function (e) {
         e.preventDefault();

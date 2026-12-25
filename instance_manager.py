@@ -1,4 +1,4 @@
-"""Дополнительные процессы одного проекта: аккаунты, отдельные ключи, запуск и остановка."""
+"""Дополнительные процессы одного проекта: аккаунты, запуск и остановка; API-ключи общие (ai_router)."""
 
 import atexit
 from concurrent.futures import ThreadPoolExecutor
@@ -209,13 +209,17 @@ def _status(row):
                 'message': 'Запускается…' if time.time() - runtime.get('started_at', 0) < 60 else 'Интерфейс пока недоступен. Проверьте журнал запуска.'}
 
 
-def _public(row, status):
-    # Ключи общие для всех инстансов: хранилище ai_router.
+def _shared_key_counts():
     keys = ai_router.keys.list_keys()
+    return {provider: sum(1 for key in keys if key.get('provider', 'gemini') == provider and key.get('enabled', True))
+            for provider in ('gemini', 'openai')}
+
+
+def _public(row, status, key_counts=None):
+    # Ключи общие для всех инстансов: хранилище ai_router.
     return {'id': row['id'], 'name': row['name'], 'account_name': row['account_name'],
             'port': row['port'], 'url': f'http://127.0.0.1:{row["port"]}/',
-            'keys': {provider: sum(1 for key in keys if key.get('provider', 'gemini') == provider and key.get('enabled', True))
-                     for provider in ('gemini', 'openai')},
+            'keys': key_counts if key_counts is not None else _shared_key_counts(),
             'log': f'logs/instance_{row["id"]}.console.log',
             'state': status.get('state'), 'message': status.get('message', '')}
 
@@ -227,9 +231,10 @@ def list_instances():
             states = list(executor.map(_status, rows))
     else: states = []
     accounts = _load_accounts()
-    return {'instances': [_public(row, status) for row, status in zip(rows, states)],
+    key_counts = _shared_key_counts()
+    return {'instances': [_public(row, status, key_counts) for row, status in zip(rows, states)],
             'accounts': list(accounts), 'main': {'name': _own['name'], 'account_name': _own['account_name'],
-                'url': f'http://127.0.0.1:{_own["port"]}/', 'state': 'ready'}}
+                'url': f'http://127.0.0.1:{_own["port"]}/', 'state': 'ready', 'keys': key_counts}}
 
 
 def _free_port(port):
@@ -267,7 +272,8 @@ def create(name, account_name='', new_account_name='', gemini_keys='', openai_ke
         number = max([int(os.getenv('INSTANCE_NUMBER', 1))] + [row['number'] for row in existing]) + 1
         row = {'id': instance_id, 'name': name, 'account_name': account_name, 'session': session,
                'port': port, 'number': number, 'token': secrets.token_hex(32)}
-        ai_router.keys.import_keys(keys, source='TeekaGramAi')
+        if keys:
+            ai_router.keys.import_keys(keys, source='TeekaGramAi')
         _save_accounts(accounts)
         _save_profile(row)
     return _public(row, {'state': 'stopped', 'message': 'Создан. Можно запускать.'})
@@ -356,6 +362,13 @@ def own_snapshot():
 def set_server(server):
     global _server
     _server = server
+
+
+def stop_own():
+    """Stops the web server; main() then disconnects Telegram and the process exits."""
+    if _server is not None:
+        threading.Thread(target=_server.shutdown, daemon=True).start()
+    return os.getpid()
 
 
 def control(token, action):

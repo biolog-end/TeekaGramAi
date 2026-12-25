@@ -19,6 +19,34 @@
                 <div class="seg" id="schedule-kind" role="tablist" aria-label="Тип задачи">
                     <button type="button" data-kind="send" class="active">Сообщение</button>
                     <button type="button" data-kind="leave" id="schedule-kind-leave">Только уход</button>
+                    <button type="button" data-kind="whisper" id="schedule-kind-whisper">Прошептать</button>
+                </div>
+
+                <div id="schedule-whisper-fields" hidden>
+                    <div class="schedule-item" id="whisper-active-box" hidden style="margin-bottom:10px;">
+                        <div class="schedule-item-main">
+                            <div class="schedule-item-top"><span class="badge warn">Ждёт следующего ответа</span> <b>Шёпот</b></div>
+                            <div class="schedule-item-prompt" id="whisper-active-text"></div>
+                        </div>
+                        <div class="schedule-item-actions">
+                            <button type="button" class="btn btn-sm btn-danger" id="whisper-clear-btn">Сбросить</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label for="whisper-text">Что прошептать нейросети</label>
+                        <textarea id="whisper-text" rows="3"
+                                  placeholder="Например: попроси у него фото кота или мягко смени тему разговора"></textarea>
+                        <div class="field-hint">
+                            На следующем ответе нейросети сразу после блока памяти добавится отдельный блок
+                            <code>Что я хочу сейчас сделать:</code> с этим текстом. После отправки ответа
+                            шёпот автоматически сбросится.
+                        </div>
+                    </div>
+                    <label class="switch">
+                        <input type="checkbox" id="whisper-send-now">
+                        <span class="track"></span>
+                        <span>Написать сразу, не дожидаясь нового сообщения (если идёт авто-режим)</span>
+                    </label>
                 </div>
 
                 <div id="schedule-leave-only" hidden>

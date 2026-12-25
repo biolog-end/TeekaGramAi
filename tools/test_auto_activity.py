@@ -252,7 +252,7 @@ class ActivityTests(unittest.TestCase):
             return True, None
         def bridge(coro, timeout=60):
             return asyncio.run(coro)
-        with patch.object(bot_logic, 'replace_standalone_sticker_names', side_effect=lambda text: text), \
+        with patch.object(bot_logic, 'replace_standalone_sticker_names', side_effect=lambda text, **kwargs: text), \
              patch.object(bot_logic, 'send_telegram_message', side_effect=text_send), \
              patch.object(bot_logic, 'send_sticker_by_codename', side_effect=sticker_send), \
              patch.object(bot_logic, 'run_in_telegram_loop', side_effect=bridge), \
@@ -292,7 +292,7 @@ class ActivityTests(unittest.TestCase):
         def bridge(coro, timeout=60):
             return asyncio.run(coro)
 
-        with patch.object(bot_logic, 'replace_standalone_sticker_names', side_effect=lambda text: text), \
+        with patch.object(bot_logic, 'replace_standalone_sticker_names', side_effect=lambda text, **kwargs: text), \
              patch.object(bot_logic, 'send_telegram_message', side_effect=text_send), \
              patch.object(bot_logic, 'send_sticker_by_id', side_effect=sticker_id_send), \
              patch.object(bot_logic, 'run_in_telegram_loop', side_effect=bridge), \
@@ -565,6 +565,19 @@ class ActualDelayTests(unittest.IsolatedAsyncioTestCase):
              patch.object(telegram_utils.asyncio, 'sleep', new_callable=AsyncMock), self.assertLogs(level='ERROR'):
             self.assertEqual(await telegram_utils.send_telegram_message(-900, 'привет', settings={}, progress=broken), (True, None))
         self.client.send_message.assert_awaited_once()
+
+
+class BackgroundEntryTests(unittest.TestCase):
+    def test_background_entry_keeps_the_current_operation(self):
+        with patch.object(auto_activity.events, 'publish') as publish:
+            auto_activity.reset(-901)
+            auto_activity.record(-901, 'generating', 'Пишу ответ')
+            progress = lambda phase, message, **details: auto_activity.record(-901, phase, message, **details)
+            auto_activity.in_background(progress)('memory', 'Обновляю память', model='m')
+        snapshot = auto_activity.snapshot(-901)
+        self.assertEqual(snapshot['current']['phase'], 'generating')
+        self.assertEqual(snapshot['entries'][-1]['phase'], 'memory')
+        self.assertEqual(publish.call_args.args[1]['current']['phase'], 'generating')
 
 
 if __name__ == '__main__':

@@ -10,11 +10,13 @@ import json
 import shutil
 from telethon import errors, functions
 from telethon import events as telethon_events
+from telethon import utils as telethon_utils
 import events
 import image_history
 import voice_history
 import inline_buttons
 import bot_menu
+import media_shrink
 import slow_mode
 import instance_paths
 import instance_auth
@@ -340,12 +342,29 @@ async def get_sticker_model_media(sticker_id, access_hash=None, message=None,
         return None, None
     return await asyncio.shield(task)
 
+_offline_until = 0.0  # time.monotonic(): до этого момента аккаунт держится «не в сети»
+
+
+async def go_offline(seconds):
+    """Персонаж «вышел из сети» (решение Decision): статус offline на seconds секунд."""
+    global _offline_until
+    _offline_until = max(_offline_until, time.monotonic() + max(0.0, float(seconds)))
+    try:
+        await client(UpdateStatusRequest(offline=True))
+        logging.info("Статус 'offline' на %.0f с.", seconds)
+        return True, None
+    except Exception as e:
+        logging.warning(f"Не удалось поставить статус 'offline': {e}")
+        return False, str(e)
+
+
 async def update_online_status_periodically(client_instance):
-    """Фоновая задача для поддержания статуса 'online'."""
+    """Фоновая задача для поддержания статуса 'online' (или 'offline', пока персонаж вышел)."""
     while client_instance and client_instance.is_connected():
         try:
-            await client_instance(UpdateStatusRequest(offline=False))
-            logging.info("Статус 'online' обновлен.")
+            offline = time.monotonic() < _offline_until
+            await client_instance(UpdateStatusRequest(offline=offline))
+            logging.info("Статус '%s' обновлен.", 'offline' if offline else 'online')
         except Exception as e:
             logging.warning(f"Не удалось обновить статус 'online': {e}")
         
@@ -937,6 +956,20 @@ async def get_chat_info(chat_id):
     return chat_info, error
 
 
+async def send_plain_message(target, text):
+    """Отправить текст как есть (без команд и «очеловечивания») по ID или @username. (chat_info, error)."""
+    if not client or not client.is_connected() or not await client.is_user_authorized():
+        return None, "Telegram client not connected or authorized."
+    try:
+        # Сущность, а не entity.id: у групп ID в диалогах с префиксом -100, у сущности - без.
+        entity = await client.get_entity(target)
+        await client.send_message(entity, text)
+    except Exception as e:
+        logging.error(f"send_plain_message({target}): {e}")
+        return None, f"Не удалось отправить: {e}"
+    return {'id': entity.id, 'name': telethon_utils.get_display_name(entity)}, None
+
+
 async def get_avatar(chat_id, photo_id):
     """Путь к аватарке чата, скачивая её при первом обращении.
 
@@ -1421,6 +1454,12 @@ async def get_formatted_history(chat_id, limit=60, group_threshold_minutes=4.5, 
             async def preload_media(message):
                 result = await get_media_for_message(
                     chat_id, message.id, message=message, wait_for_download=False)
+                if result and result[0]:
+                    # Сжатие (FFmpeg/Pillow) - блокирующее, а мы внутри Telethon-loop.
+                    parts = await asyncio.to_thread(
+                        media_shrink.prepare, result[0], settings,
+                        os.path.join(MEDIA_CACHE_DIR, f'{chat_id}_{message.id}'))
+                    result = (parts, result[1])
                 return message.id, result
 
             jobs = []
@@ -1628,11 +1667,11 @@ async def get_formatted_history(chat_id, limit=60, group_threshold_minutes=4.5, 
                         if media_path:
                             try:
                                 with open(media_path, 'rb') as f:
-                                    content_parts.append({
+                                    content_parts.append(media_shrink.annotate({
                                         'mime_type': media_mime,
                                         'image_base64': base64.b64encode(f.read()).decode('utf-8'),
                                         'sticker_id': msg.sticker.id,
-                                    })
+                                    }, settings))
                             except IOError as e:
                                 logging.debug(f"Не удалось прочитать медиа стикера {media_path}: {e}")
                         elif not codename:
@@ -1784,6 +1823,11 @@ async def send_telegram_reaction(chat_id, message_id, emoji):
         logging.warning(f"Не удалось поставить реакцию: сообщение с ID {message_id} не найдено в чате {chat_id}.")
         return True, f"Message ID {message_id} not found (skipped)."
     except errors.ReactionInvalidError:
+        # text_utils импортирует этот модуль - на уровне модуля был бы цикл.
+        from text_utils import NEUTRAL_REACTION
+        if emoji != NEUTRAL_REACTION:
+            logging.warning(f"Реакции '{emoji}' нет в этом чате - ставлю нейтральную '{NEUTRAL_REACTION}'.")
+            return await send_telegram_reaction(chat_id, message_id, NEUTRAL_REACTION)
         logging.error(f"Не удалось поставить реакцию: эмодзи '{emoji}' не является валидной реакцией в этом чате.")
         return True, f"Emoji '{emoji}' is not a valid reaction (skipped)."
     except (errors.ChatAdminRequiredError, errors.ChatWriteForbiddenError,

@@ -550,6 +550,11 @@ input[type="range"] { accent-color: var(--accent); width: 100%; margin: 0; }
 
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
 
+/* Вариант решения Decision: переключатель и его описание для модели в одну строку. */
+.decision-option { display: grid; grid-template-columns: 190px 1fr; gap: 4px 12px; align-items: center; margin-bottom: 6px; }
+.decision-option-name { font-size: 13px; color: var(--text); padding-left: 40px; }
+@media (max-width: 620px) { .decision-option { grid-template-columns: 1fr; } }
+
 /* Поля персонажа подкрашены, чтобы в длинной форме не путать память с личностью. */
 .tone-personality { --tone: #e0a800; }
 .tone-context     { --tone: #1565c0; }
@@ -1093,7 +1098,82 @@ input[type="range"] { accent-color: var(--accent); width: 100%; margin: 0; }
   border-top: 1px solid var(--border);
 }
 #describe-run[hidden],
+#describe-stop[hidden],
+.sticker-live-box[hidden],
 .sticker-ai-stage[hidden] { display: none; }
+.sticker-live-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+.sticker-live-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--heading);
+}
+.sticker-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: 0 0 auto;
+  animation: stickerLivePulse 1.2s ease-in-out infinite;
+}
+@keyframes stickerLivePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
+.sticker-live-model {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.sticker-live-timer {
+  flex: 0 0 auto;
+  font: 600 11.5px/1 ui-monospace, monospace;
+  color: var(--text-dim);
+}
+.sticker-live-batch {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text);
+}
+.sticker-live-detail {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.sticker-live-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.sticker-live-thumbs:empty { display: none; }
+.sticker-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 3px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  font-size: 11px;
+  color: var(--text);
+}
+.sticker-live-chip img {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  border-radius: 3px;
+}
 .sticker-media-error { color: var(--danger); }
 .sticker-result-pack {
   margin: 7px 0;
@@ -1434,19 +1514,136 @@ body.guide-toasts-top .toasts { top: 56px; bottom: auto; }
 
 /* ========================= АДАПТИВ ========================= */
 
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+
+/* На десктопе пункты меню «⋯» стоят прямо в шапке. */
+.topbar-more { display: contents; }
+.topbar-more-toggle, .topbar-more-label, .topbar-back, .btn.mobile-only { display: none; }
+#controls { scroll-margin-top: 52px; }
+
+/* Сенсорный экран: кнопки и поля под палец, независимо от ширины. */
+@media (pointer: coarse) {
+  .btn { height: 36px; padding: 0 12px; }
+  .btn-sm { height: 34px; padding: 0 10px; }
+  .btn-icon { width: 36px; height: 36px; padding: 0; }
+  .preset { height: 34px; padding: 0 12px; }
+  .seg button { height: 32px; padding: 0 14px; }
+  input[type="text"], input[type="number"], input[type="password"], input[type="search"],
+  input[type="datetime-local"], select { height: 38px; }
+  .switch { padding: 7px 0; }
+  .tab { padding: 10px 12px; }
+  .chat-item { min-height: 54px; }
+  .combo-option { padding: 9px 10px; }
+  .combo-toggle { width: 32px; height: 32px; }
+  .sticker-item { padding: 8px; }
+  /* Экранная клавиатура открыта (app.js, initModalTyping) - кнопки модалки не всплывают под палец. */
+  body.modal-typing .modal-foot { display: none; }
+}
+
 @media (max-width: 620px) {
   .page { padding: 8px 8px 16px; }
-  .topbar { padding: 0 10px; gap: 8px; }
-  .topbar-brand span:not(.logo) { display: none; }
-  .msg { max-width: 90%; }
   .grid-2 { grid-template-columns: 1fr; }
   .sticker-items { grid-template-columns: 1fr; }
   .toasts { left: 8px; right: 8px; bottom: 8px; max-width: none; }
-  .chat-panel { height: 60vh; min-height: 340px; }
-  .controls-grid { padding: 10px; gap: 10px; }
-  .card-head input[type="search"] { width: 140px; }
+  .controls-grid { padding: 10px; gap: 14px; }
   .call-banner { flex-wrap: wrap; gap: 6px; padding: 8px 10px; font-size: 12.5px; }
   .call-banner-info { max-width: 100%; }
+  .guide-offer { left: 8px; right: 8px; bottom: 8px; width: auto; max-width: none; }
+
+  /* 16px в полях - иначе iOS приближает страницу при фокусе. */
+  input[type="text"], input[type="number"], input[type="password"], input[type="search"],
+  input[type="datetime-local"], select, textarea { font-size: 16px; }
+
+  /* Шапка: логотип-«назад», имя чата, точка связи, звонок и меню «⋯». */
+  .topbar { padding: 0 6px 0 10px; gap: 8px; }
+  .topbar-brand { gap: 4px; }
+  .topbar-brand-name, .instance-label, .topbar-title span, .topbar-chats { display: none; }
+  .topbar-back { display: block; font-size: 24px; line-height: 20px; color: var(--text-dim); margin-top: -3px; }
+  .topbar-title strong { font-size: 14px; }
+  .topbar-actions { gap: 2px; margin-left: auto; }
+  #connection-badge { font-size: 0; gap: 0; padding: 0 8px; }
+  #connection-badge .dot { width: 8px; height: 8px; }
+  #call-btn .call-btn-label { display: none; }
+  #call-btn:not([hidden]) { width: 36px; padding: 0; border-color: transparent; }
+  .topbar-more-toggle { display: inline-flex; font-size: 18px; border-color: transparent; }
+  .topbar-more {
+    display: none;
+    position: absolute; top: calc(100% + 4px); right: 6px; z-index: 60;
+    flex-direction: column; align-items: stretch; gap: 2px;
+    min-width: 230px; padding: 6px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow);
+  }
+  .topbar-more.open { display: flex; }
+  .topbar-more .btn {
+    width: 100%; height: 42px; padding: 0 12px;
+    justify-content: flex-start; gap: 10px;
+    font-size: 14px; font-weight: 500;
+    background: none; border-color: transparent;
+  }
+  .topbar-more .btn:hover:not(:disabled) { background: var(--surface-2); border-color: transparent; }
+  .topbar-more .btn.mobile-only { display: inline-flex; }
+  .topbar-more .topbar-more-label { display: inline; }
+
+  /* Чат на всю высоту экрана; панель управления ниже, до неё - прокруткой или из меню «⋯». */
+  .page-chat_page .page { padding: 0 0 16px; }
+  .page-chat_page .chat-panel {
+    height: calc(100vh - 44px);
+    height: calc(100dvh - 44px);
+    min-height: 320px;
+    border-width: 0 0 1px;
+    border-radius: 0;
+  }
+  .page-chat_page .controls, .page-chat_page .auto-activity { margin: 8px; }
+  .chat-toolbar { padding: 4px 8px; gap: 6px; }
+  .chat-toolbar .limit-label, #open-export { display: none; }
+  .chat-toolbar input.input-narrow { width: 56px; height: 34px; font-size: 16px; }
+  #auto-badge { font-size: 0; gap: 0; }
+  #auto-badge .dot { width: 8px; height: 8px; }
+  .chat-scroll { padding: 8px 8px 4px; }
+  .msg { max-width: 88%; }
+  .bubble audio { width: 100%; max-width: 240px; }
+
+  .composer { padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); }
+  .composer-row { flex-wrap: wrap; }
+  .composer textarea { flex: 1 1 100%; min-height: 44px; max-height: 35vh; resize: none; field-sizing: content; }
+  .composer-row .btn { flex: 1 1 0; height: 40px; padding: 0 8px; }
+  .composer-row #generate-btn { flex-grow: 1.6; }
+  .composer-hint { display: none; }
+
+  /* Ключ API: кнопки уходят под поля, иначе поля сжимаются в щель. */
+  .key-row { grid-template-columns: auto minmax(0, 1fr); align-items: start; }
+  .key-row > div:last-child {
+    grid-column: 2;
+    flex-direction: row !important; align-items: center !important; flex-wrap: wrap;
+  }
+
+  /* Список чатов занимает экран, остальное - прокруткой ниже. */
+  .page-index .chat-list { max-height: calc(100dvh - 120px); }
+  .card-head input[type="search"] { width: auto; flex: 1; max-width: 220px; }
+
+  /* Модалки - листом снизу: короткие остаются короткими, длинные почти на весь экран. */
+  .modal { padding: 0; }
+  .modal.open { place-items: end stretch; }
+  .modal-box, .modal-box.wide {
+    max-width: none;
+    max-height: calc(100dvh - 16px);
+    border-width: 1px 0 0;
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  }
+  .modal-head { height: 48px; padding: 0 6px 0 14px; flex: none; }
+  .modal-head .btn-icon { width: 40px; height: 40px; font-size: 16px; border-color: transparent; }
+  .modal-body { padding: 12px; }
+  .modal-foot { padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); }
+  .modal-foot .btn { flex: 1 1 auto; height: 40px; }
+  .tabs {
+    flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+    margin: 0 -12px 14px; padding: 0 8px;
+  }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab { flex: none; white-space: nowrap; }
 }
 
 /* Голосовые звонки - активный баннер над лентой */

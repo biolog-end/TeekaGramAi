@@ -14,7 +14,7 @@ import sticker_media
 import voice_history
 
 DEFAULT_VOICE = 'Puck'
-DEFAULT_TTS_MODEL = 'gemini-3.8-flash-tts'
+DEFAULT_TTS_MODEL = ai_router.DEFAULT_TTS_CHAIN[0]
 ENHANCE_TIMEOUT_S = 120
 TTS_TIMEOUT_S = 180
 # Дольше этого озвучка не ждётся: голосовое уходит текстом.

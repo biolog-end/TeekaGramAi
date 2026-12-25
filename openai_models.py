@@ -10,6 +10,7 @@ import openai_budget as ob
 CATALOG_UPDATED = ob.PRICES_CHECKED
 DEFAULT_MODEL = ob.DEFAULT_MODEL
 MEMORY_MODEL = ob.LIGHT_MODEL
+RETIRED_MODELS = ob.RETIRED_MODELS
 
 FREE_TIER_GROUPS = {group: {'limit': info['limit'], 'label': info['label'], 'models': set(info['models'])}
                     for group, info in ob.DEFAULT_GROUPS.items()}

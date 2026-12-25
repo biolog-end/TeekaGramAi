@@ -187,6 +187,60 @@ const App = (function () {
         requestAnimationFrame(function () { document.body.classList.add('theme-ready'); });
     }
 
+    /* ---------------------- Меню «⋯» в шапке (телефон) ---------------------- */
+
+    function initTopbarMore() {
+        const toggle = document.getElementById('topbar-more-toggle');
+        const menu = document.getElementById('topbar-more');
+        if (!toggle || !menu) return;
+        function setOpen(open) {
+            menu.classList.toggle('open', open);
+            toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+        toggle.addEventListener('click', function (e) {
+            e.stopPropagation();
+            setOpen(!menu.classList.contains('open'));
+        });
+        // Пункт меню делает своё дело (модалка, переход), а меню закрывается.
+        menu.addEventListener('click', function (e) {
+            const item = e.target.closest('.btn');
+            if (!item) return;
+            setOpen(false);
+            // Дубль кнопки, спрятанной на узком экране: жмём оригинал.
+            const proxy = item.dataset.proxyClick && document.getElementById(item.dataset.proxyClick);
+            if (proxy) proxy.click();
+        });
+        document.addEventListener('click', function (e) {
+            if (!menu.contains(e.target)) setOpen(false);
+        });
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape') setOpen(false);
+        });
+    }
+
+    /* ---------------------- Печать в модалке (телефон) ---------------------- */
+
+    // iOS с запозданием поднимает кнопки модалки над экранной клавиатурой, и они
+    // оказываются под пальцем. Пока поле в модалке в фокусе, кнопок нет.
+    const TYPING_FIELDS = 'textarea, input:not([type]), input[type="text"], input[type="number"], ' +
+        'input[type="search"], input[type="password"], input[type="email"], input[type="url"], input[type="tel"]';
+
+    function initModalTyping() {
+        if (!window.matchMedia('(pointer: coarse)').matches) return;
+        function typingInModal(el) {
+            return !!(el && el.matches && el.matches(TYPING_FIELDS) && el.closest('.modal'));
+        }
+        document.addEventListener('focusin', function (e) {
+            if (typingInModal(e.target)) document.body.classList.add('modal-typing');
+        });
+        document.addEventListener('focusout', function () {
+            // При переходе к следующему полю фокус приходит сразу после focusout.
+            setTimeout(function () {
+                if (!typingInModal(document.activeElement)) document.body.classList.remove('modal-typing');
+            }, 0);
+        });
+    }
+
     /* ---------------------- Прочее ---------------------- */
 
     /* «40 с», «12 мин», «5 ч 3 мин» - для кулдаунов ключей. */
@@ -201,8 +255,10 @@ const App = (function () {
 
     document.addEventListener('DOMContentLoaded', function () {
         initTheme();
+        initTopbarMore();
         initModals();
         initTabs();
+        initModalTyping();
     });
 
     return {

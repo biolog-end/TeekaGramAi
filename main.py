@@ -98,7 +98,8 @@ def inject_instance_number():
     row = instance_manager.profile(instance_paths.INSTANCE_ID) if instance_paths.IS_MANAGED else None
     return dict(instance_number=INSTANCE_NUMBER, instance_name=row['name'] if row else 'Основной инстанс',
                 is_managed_instance=instance_paths.IS_MANAGED, instance_manager_url=instance_paths.manager_url(),
-                gemini_profile_date='.'.join(reversed(gemini_budget.PROFILE_DATE.split('-'))))
+                gemini_profile_date='.'.join(reversed(gemini_budget.PROFILE_DATE.split('-'))),
+                default_live_model=gemini_budget.DEFAULT_LIVE_MODEL, default_tts_model=gemini_budget.DEFAULT_TTS_MODEL)
 
 
 app.before_request(instance_routes.access_check)
@@ -107,6 +108,7 @@ app.add_url_rule('/api/instances', 'instances_list', instance_routes.list_instan
 app.add_url_rule('/api/instances/create', 'instances_create', instance_routes.create_instance, methods=['POST'])
 app.add_url_rule('/api/instances/<instance_id>/<action>', 'instances_action', instance_routes.instance_action, methods=['POST'])
 app.add_url_rule('/api/instance/control', 'instance_control', instance_routes.control, methods=['POST'])
+app.add_url_rule('/api/instance/shutdown', 'instance_shutdown', instance_routes.shutdown, methods=['POST'])
 app.add_url_rule('/login', 'instance_login', instance_routes.login)
 app.add_url_rule('/api/login', 'instance_login_status', instance_routes.login_status)
 app.add_url_rule('/api/login/submit', 'instance_login_submit', instance_routes.login_submit, methods=['POST'])
@@ -195,6 +197,14 @@ app.add_url_rule('/api/calls/<sint:chat_id>/state', 'calls_state', web_routes.ca
 app.add_url_rule('/api/calls/<sint:chat_id>/start', 'calls_start', web_routes.calls_start_route, methods=['POST'])
 app.add_url_rule('/api/calls/<sint:chat_id>/discard', 'calls_discard', web_routes.calls_discard_route, methods=['POST'])
 app.add_url_rule('/api/calls/transcript/<int:call_id>', 'calls_transcript', web_routes.calls_transcript_route)
+app.add_url_rule('/api/resolve_user', 'resolve_user', web_routes.resolve_user_route)
+app.add_url_rule('/api/recent_chats', 'recent_chats', web_routes.recent_chats_route)
+app.add_url_rule('/api/send_text', 'send_text', web_routes.send_text_route, methods=['POST'])
+
+# Шёпот нейросети (одноразовая подсказка на следующий ответ)
+app.add_url_rule('/api/whisper/<sint:chat_id>', 'whisper_get_route', web_routes.whisper_get_route, methods=['GET'])
+app.add_url_rule('/api/whisper/<sint:chat_id>', 'whisper_set_route', web_routes.whisper_set_route, methods=['POST'])
+app.add_url_rule('/api/whisper/<sint:chat_id>/clear', 'whisper_clear_route', web_routes.whisper_clear_route, methods=['POST'])
 
 # Персонажи
 app.add_url_rule('/chat/<sint:chat_id>/set_active_character', 'set_active_character', web_routes.set_active_character, methods=['POST'])

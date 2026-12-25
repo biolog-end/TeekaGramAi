@@ -220,6 +220,10 @@
             Schedule.receive(data);
             return;
         }
+        if (type === 'whisper') {
+            Schedule.receiveWhisper(data);
+            return;
+        }
         if (type === 'cluster_active_chat') {
             const root = Number(data.root_chat_id);
             const active = Number(data.active_chat_id);
@@ -258,6 +262,10 @@
             if (n) App.toast('Модель ответила отказом. В карантин ушло стикеров: ' + n + '. Повторяю без картинок.', 'warning');
             scheduleReload();
             loadQuarantine();
+            return;
+        }
+        if (type === 'sticker_describe') {
+            StickerDescriber.receiveProgress(data);
             return;
         }
         if (type === 'generation') {
@@ -715,6 +723,42 @@
         if (currentProvider === 'openai') refreshBudget();
     }
 
+    function populateStickerModelSelect(modelList) {
+        const select = $('describe-model');
+        if (!select || !Array.isArray(modelList) || !modelList.length) return;
+        const current = select.value !== undefined ? select.value : (select.dataset.savedModel || '');
+        const existingIds = new Set();
+        select.replaceChildren();
+
+        const autoOpt = document.createElement('option');
+        autoOpt.value = '';
+        autoOpt.textContent = 'Авто (модель чата / Gemini по умолчанию)';
+        select.appendChild(autoOpt);
+
+        modelList.forEach(function (model) {
+            if (!model || !model.id || existingIds.has(model.id)) return;
+            existingIds.add(model.id);
+            const opt = document.createElement('option');
+            opt.value = model.id;
+            const tier = model.free_tier
+                ? (model.provider === 'gemini' ? 'есть Free Tier' : 'бесплатная')
+                : (model.free_tier === false ? 'платная' : 'тариф неизвестен');
+            let label = String(model.provider || '').toUpperCase() + ' · ' + (model.label || model.id)
+                + ' · ' + (model.price || '—') + ' · ' + tier;
+            if (model.access_note) label += ' · ' + model.access_note;
+            opt.textContent = label;
+            select.appendChild(opt);
+        });
+
+        if (current && !existingIds.has(current)) {
+            const customOpt = document.createElement('option');
+            customOpt.value = current;
+            customOpt.textContent = current + ' (сохранена ранее)';
+            select.insertBefore(customOpt, select.children[1] || null);
+        }
+        select.value = current;
+    }
+
     async function initModels() {
         savedModel = $('model-input').value.trim();
         syncHiddenModel();
@@ -722,6 +766,7 @@
         const data = await App.get(C.urls.models);
         if (!data) return;
         models = data.models || [];
+        populateStickerModelSelect(models);
         const fallbackCatalog = $('fallback-model-catalog');
         if (fallbackCatalog) models.forEach(function (model) {
             const option = document.createElement('option'); option.value = model.id;
@@ -799,7 +844,8 @@
         const box = $('reply-text');
         box.value = data.reply || '';
         $('send-btn').disabled = !box.value.trim();
-        box.focus();
+        // На телефоне фокус открыл бы клавиатуру поверх только что пришедшего ответа.
+        if (!window.matchMedia('(pointer: coarse)').matches) box.focus();
         if (!data.reply) App.toast('Модель вернула пустой ответ.', 'warning');
     }
 
@@ -1021,7 +1067,8 @@
         const form = $('character-form');
         const payload = {};
         form.querySelectorAll('input, textarea, select').forEach(function (field) {
-            if (field.name) payload[field.name] = field.value;
+            if (!field.name) return;
+            payload[field.name] = field.type === 'checkbox' ? (field.checked ? 'on' : '') : field.value;
         });
         const data = await App.post(C.urls.saveCharacter, payload);
         if (!data) return;
@@ -1216,6 +1263,10 @@
         if (!remaining) loadQuarantine();
     }
 
+    const StickerDescriber = {
+        receiveProgress: function () {},
+    };
+
     function initStickers() {
         const form = $('sticker-form');
         if (!form) return;
@@ -1295,6 +1346,9 @@
 
         const describeFindBtn = $('describe-find');
         const describeBtn = $('describe-run');
+        const describeStopBtn = $('describe-stop');
+        const describeModelEl = $('describe-model');
+        const describeBatchEl = $('describe-batch-size');
         const describerPrompt = $('describe-system-prompt');
         const saveDescriberPrompt = $('describe-prompt-save');
         const resetDescriberPrompt = $('describe-prompt-reset');
@@ -1303,7 +1357,143 @@
         const resultSection = $('describe-result-section');
         const resultGrid = $('describe-result-grid');
         const resultPacks = $('describe-result-packs');
+        const liveBox = $('describe-live-box');
+        const liveModelEl = $('describe-live-model');
+        const liveTimerEl = $('describe-live-timer');
+        const liveBatchEl = $('describe-live-batch');
+        const liveDetailEl = $('describe-live-detail');
+        const liveThumbsEl = $('describe-live-thumbs');
         let foundStickerIds = [];
+        let foundCandidatesById = {};
+        let describeRunning = false;
+        let describeStopRequested = false;
+        let describeTimerId = null;
+        let describeStartedAt = 0;
+        let describeRunTotals = { described: 0, quarantined: 0, totalStickers: 0 };
+
+        function readBatchSize() {
+            const min = Number(describeBatchEl && describeBatchEl.min) || 1;
+            const max = Number(describeBatchEl && describeBatchEl.max) || 50;
+            let val = Math.round(Number(describeBatchEl && describeBatchEl.value) || 12);
+            if (!Number.isFinite(val)) val = 12;
+            val = Math.max(min, Math.min(max, val));
+            if (describeBatchEl && String(val) !== describeBatchEl.value) {
+                describeBatchEl.value = String(val);
+            }
+            return val;
+        }
+
+        function selectedStickerModel() {
+            return describeModelEl ? String(describeModelEl.value || '').trim() : '';
+        }
+
+        function updateDescribeRunLabel() {
+            if (!describeBtn) return;
+            const total = foundStickerIds.length;
+            if (!total) {
+                describeBtn.textContent = 'Отправить нейросети';
+                return;
+            }
+            const batchSize = readBatchSize();
+            const batches = Math.ceil(total / batchSize);
+            describeBtn.textContent = batches > 1
+                ? ('Отправить нейросети (' + total + ' шт. · ' + batches + ' пачек по ' + batchSize + ')')
+                : ('Отправить нейросети (' + total + ' шт.)');
+        }
+
+        function fmtElapsed(ms) {
+            const sec = Math.max(0, Math.floor(ms / 1000));
+            const m = Math.floor(sec / 60);
+            const s = sec % 60;
+            return m + ':' + (s < 10 ? '0' : '') + s;
+        }
+
+        function startLiveTimer() {
+            stopLiveTimer();
+            describeStartedAt = Date.now();
+            if (liveTimerEl) liveTimerEl.textContent = '0:00';
+            describeTimerId = setInterval(function () {
+                if (liveTimerEl) liveTimerEl.textContent = fmtElapsed(Date.now() - describeStartedAt);
+            }, 1000);
+        }
+
+        function stopLiveTimer() {
+            if (describeTimerId) {
+                clearInterval(describeTimerId);
+                describeTimerId = null;
+            }
+        }
+
+        function renderLiveThumbs(items) {
+            if (!liveThumbsEl) return;
+            liveThumbsEl.replaceChildren();
+            (items || []).forEach(function (item) {
+                const chip = document.createElement('span');
+                chip.className = 'sticker-live-chip';
+                const id = String(item.id || item);
+                const img = document.createElement('img');
+                img.src = '/sticker/' + encodeURIComponent(id);
+                img.alt = id;
+                img.addEventListener('error', function () { img.remove(); }, { once: true });
+                chip.appendChild(img);
+                const label = document.createElement('span');
+                const packTitle = item.set_title ? (' · ' + item.set_title) : '';
+                label.textContent = (item.emoji || '◻') + ' #' + id.slice(-4);
+                chip.title = 'sticker_id: ' + id + packTitle;
+                chip.appendChild(label);
+                liveThumbsEl.appendChild(chip);
+            });
+        }
+
+        function updateLiveBox(info) {
+            if (!liveBox) return;
+            liveBox.hidden = false;
+            if (info.model && liveModelEl) {
+                liveModelEl.textContent = 'Ждём модель: ' + info.model;
+            }
+            if (liveBatchEl && (info.batch_index || info.batch_total || info.batch_count)) {
+                const parts = [];
+                if (info.batch_index && info.batch_total) {
+                    parts.push('Пачка ' + info.batch_index + ' из ' + info.batch_total);
+                }
+                if (info.batch_count) {
+                    let countStr = info.batch_count + ' стик.';
+                    if (info.reference_count) countStr += ' + ' + info.reference_count + ' этал.';
+                    parts.push(countStr);
+                }
+                if (info.packs && info.packs.length) {
+                    const shown = info.packs.slice(0, 3).map(function (p) { return '«' + p + '»'; }).join(', ');
+                    parts.push('паки: ' + shown + (info.packs.length > 3 ? ' +' + (info.packs.length - 3) : ''));
+                }
+                if (describeRunTotals.described || describeRunTotals.quarantined) {
+                    parts.push('уже готово: ' + describeRunTotals.described +
+                        (describeRunTotals.quarantined ? ', в карантине: ' + describeRunTotals.quarantined : ''));
+                }
+                liveBatchEl.textContent = parts.join(' · ');
+            }
+            if (liveDetailEl && info.detail !== undefined) {
+                liveDetailEl.textContent = info.detail || '';
+            }
+            if (info.items && info.items.length) {
+                renderLiveThumbs(info.items);
+            }
+        }
+
+        StickerDescriber.receiveProgress = function (data) {
+            if (!data || !liveBox) return;
+            if (!describeRunning && data.phase === 'error') return;
+            const detail = data.detail || data.message || '';
+            updateLiveBox({
+                model: data.model,
+                batch_index: data.batch_index,
+                batch_total: data.batch_total,
+                batch_count: data.batch_count,
+                reference_count: data.reference_count,
+                packs: data.packs,
+                items: data.items,
+                detail: detail,
+            });
+        };
 
         function addStickerMeta(card, text, className) {
             const node = document.createElement('div');
@@ -1324,9 +1514,11 @@
             candidateSection.hidden = false;
             describeBtn.hidden = true;
             foundStickerIds = [];
+            foundCandidatesById = {};
             const loads = [];
 
             (items || []).forEach(function (item) {
+                foundCandidatesById[String(item.id)] = item;
                 const card = document.createElement('div');
                 card.className = 'sticker-reference-card sticker-candidate-card';
                 const image = document.createElement('img');
@@ -1354,6 +1546,7 @@
 
             foundStickerIds = (await Promise.all(loads)).filter(Boolean);
             describeBtn.hidden = foundStickerIds.length === 0;
+            updateDescribeRunLabel();
         }
 
         function renderDescriptionResult(data) {
@@ -1389,10 +1582,31 @@
                 resultGrid.appendChild(card);
             });
         }
+
+        function saveDescriberPrefsQuiet() {
+            App.postJSON(C.urls.stickerDescriberPrompt, {
+                model_name: selectedStickerModel(),
+                batch_size: readBatchSize(),
+            }, { successToast: false });
+        }
+
+        if (describeBatchEl) {
+            describeBatchEl.addEventListener('input', updateDescribeRunLabel);
+            describeBatchEl.addEventListener('change', function () {
+                updateDescribeRunLabel();
+                saveDescriberPrefsQuiet();
+            });
+        }
+        if (describeModelEl) {
+            describeModelEl.addEventListener('change', saveDescriberPrefsQuiet);
+        }
         if (saveDescriberPrompt) {
             saveDescriberPrompt.addEventListener('click', async function () {
-                const data = await App.postJSON(C.urls.stickerDescriberPrompt,
-                    { system_prompt: describerPrompt.value });
+                const data = await App.postJSON(C.urls.stickerDescriberPrompt, {
+                    system_prompt: describerPrompt.value,
+                    model_name: selectedStickerModel(),
+                    batch_size: readBatchSize(),
+                });
                 if (data) $('describe-status').textContent = data.message;
             });
         }
@@ -1405,14 +1619,26 @@
                 }
             });
         }
+        if (describeStopBtn) {
+            describeStopBtn.addEventListener('click', function () {
+                describeStopRequested = true;
+                describeStopBtn.disabled = true;
+                describeStopBtn.textContent = 'Останавливаю после текущей пачки…';
+                if (liveDetailEl) {
+                    liveDetailEl.textContent = 'Запрошена остановка: дождёмся текущую пачку и остановимся.';
+                }
+            });
+        }
         if (describeFindBtn) {
             describeFindBtn.addEventListener('click', async function () {
                 describeFindBtn.disabled = true;
                 describeBtn.hidden = true;
                 resultSection.hidden = true;
                 candidateSection.hidden = true;
+                if (liveBox) liveBox.hidden = true;
                 candidateGrid.replaceChildren();
                 foundStickerIds = [];
+                foundCandidatesById = {};
                 const limit = Number($('describe-limit').value) || 100;
                 $('describe-status').textContent = 'Ищу стикеры и загружаю медиа…';
                 const data = await App.postJSON(C.urls.findStickers, { limit: limit });
@@ -1433,21 +1659,160 @@
         }
         if (describeBtn) {
             describeBtn.addEventListener('click', async function () {
-                describeBtn.disabled = true;
+                if (describeRunning || !foundStickerIds.length) return;
                 const limit = Number($('describe-limit').value) || 100;
+                const batchSize = readBatchSize();
+                const chosenModel = selectedStickerModel();
+                const effectiveModelLabel = chosenModel || ('авто (' + (savedModel || C.defaultModel || 'Gemini') + ')');
                 const referenceIds = Array.from(document.querySelectorAll(
                     '#describe-reference-grid [data-sticker-id]'))
                     .map(function (card) { return card.dataset.stickerId; });
-                $('describe-status').textContent = 'Модель смотрит стикеры…';
-                const data = await App.postJSON(C.urls.describeFromChat,
-                    { limit: limit, system_prompt: describerPrompt.value,
-                      reference_ids: referenceIds, candidate_ids: foundStickerIds });
+
+                const allIds = foundStickerIds.slice();
+                const batches = [];
+                for (let i = 0; i < allIds.length; i += batchSize) {
+                    batches.push(allIds.slice(i, i + batchSize));
+                }
+
+                describeRunning = true;
+                describeStopRequested = false;
+                describeRunTotals = { described: 0, quarantined: 0, totalStickers: allIds.length };
+                describeBtn.disabled = true;
+                if (describeFindBtn) describeFindBtn.disabled = true;
+                if (describeModelEl) describeModelEl.disabled = true;
+                if (describeBatchEl) describeBatchEl.disabled = true;
+                if (describeStopBtn) {
+                    describeStopBtn.hidden = batches.length <= 1;
+                    describeStopBtn.disabled = false;
+                    describeStopBtn.textContent = 'Остановить после текущей пачки';
+                }
+
+                const agg = {
+                    found: allIds.length,
+                    described: 0,
+                    quarantined: 0,
+                    requests: 0,
+                    attempts: 0,
+                    media_sent: 0,
+                    reference_examples: referenceIds.length,
+                    model: effectiveModelLabel,
+                    errors: [],
+                    added_stickers: [],
+                    added_packs_map: {},
+                };
+                const doneIds = new Set();
+                startLiveTimer();
+                $('describe-status').textContent = 'Запускаю описание: ' + allIds.length + ' стик. (' + batches.length + ' пач. по ' + batchSize + ')…';
+
+                for (let b = 0; b < batches.length; b++) {
+                    if (describeStopRequested) break;
+                    const chunk = batches[b];
+                    const chunkItems = chunk.map(function (id) {
+                        const meta = foundCandidatesById[id] || {};
+                        return {
+                            id: id,
+                            emoji: meta.emoji || '',
+                            set_title: meta.set_title || meta.set_short_name || '',
+                        };
+                    });
+                    const chunkPacks = [];
+                    chunkItems.forEach(function (it) {
+                        if (it.set_title && chunkPacks.indexOf(it.set_title) === -1) chunkPacks.push(it.set_title);
+                    });
+                    updateLiveBox({
+                        model: agg.model && b > 0 ? agg.model : effectiveModelLabel,
+                        batch_index: b + 1,
+                        batch_total: batches.length,
+                        batch_count: chunk.length,
+                        reference_count: referenceIds.length,
+                        packs: chunkPacks,
+                        items: chunkItems,
+                        detail: 'Отправляю запрос модели и жду ответ…',
+                    });
+                    if (b === 0 && liveBox) {
+                        liveBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    }
+
+                    const data = await App.postJSON(C.urls.describeFromChat, {
+                        limit: limit,
+                        system_prompt: describerPrompt.value,
+                        model_name: chosenModel,
+                        batch_size: batchSize,
+                        batch_index: b + 1,
+                        batch_total: batches.length,
+                        reference_ids: referenceIds,
+                        candidate_ids: chunk,
+                    }, { successToast: false });
+
+                    if (!data) {
+                        agg.errors.push('Пачка ' + (b + 1) + '/' + batches.length + ': запрос не завершился (таймаут или ошибка сети).');
+                        continue;
+                    }
+                    if (data.model) agg.model = data.model;
+                    agg.described += Number(data.described || 0);
+                    agg.quarantined += Number(data.quarantined || 0);
+                    agg.requests += Number(data.requests || 0);
+                    agg.attempts += Number(data.attempts || 0);
+                    agg.media_sent += Number(data.media_sent || 0);
+                    if (data.reference_examples !== undefined) agg.reference_examples = data.reference_examples;
+                    if (Array.isArray(data.errors) && data.errors.length) {
+                        agg.errors.push('Пачка ' + (b + 1) + ': ' + data.errors[0]);
+                    }
+                    (data.added_stickers || []).forEach(function (st) {
+                        agg.added_stickers.push(st);
+                        doneIds.add(String(st.sticker_id));
+                    });
+                    if (data.quarantined) {
+                        chunk.forEach(function (id) { doneIds.add(String(id)); });
+                    }
+                    (data.added_packs || []).forEach(function (pack) {
+                        const prev = agg.added_packs_map[pack.name];
+                        if (prev) {
+                            prev.created = prev.created || pack.created;
+                            if (pack.description) prev.description = pack.description;
+                        } else {
+                            agg.added_packs_map[pack.name] = Object.assign({}, pack);
+                        }
+                    });
+                    describeRunTotals.described = agg.described;
+                    describeRunTotals.quarantined = agg.quarantined;
+
+                    renderDescriptionResult({
+                        added_stickers: agg.added_stickers,
+                        added_packs: Object.values(agg.added_packs_map),
+                    });
+                    $('describe-status').textContent = 'Пачка ' + (b + 1) + '/' + batches.length +
+                        ' готова · описано: ' + agg.described + ' из ' + allIds.length +
+                        (agg.quarantined ? ' · в карантине: ' + agg.quarantined : '') +
+                        ' (модель ' + agg.model + ').';
+                }
+
+                stopLiveTimer();
+                describeRunning = false;
                 describeBtn.disabled = false;
-                if (!data) { $('describe-status').textContent = ''; return; }
-                $('describe-status').textContent = data.message ||
-                    ('Готово. Новых стикеров: ' + data.found + ', описано: ' + data.described + '.');
-                renderDescriptionResult(data);
-                if (data.described || data.quarantined) describeBtn.hidden = true;
+                if (describeFindBtn) describeFindBtn.disabled = false;
+                if (describeModelEl) describeModelEl.disabled = false;
+                if (describeBatchEl) describeBatchEl.disabled = false;
+                if (describeStopBtn) describeStopBtn.hidden = true;
+                if (liveBox) liveBox.hidden = true;
+
+                foundStickerIds = foundStickerIds.filter(function (id) { return !doneIds.has(String(id)); });
+                updateDescribeRunLabel();
+                describeBtn.hidden = foundStickerIds.length === 0;
+
+                let summary = (describeStopRequested ? 'Остановлено. ' : 'Готово. ') +
+                    'Модель: ' + agg.model + ' · пачка: ' + batchSize +
+                    ' · описано: ' + agg.described + ' из ' + allIds.length +
+                    ' · запросов: ' + agg.requests + '.';
+                if (agg.quarantined) summary += ' В карантине: ' + agg.quarantined + '.';
+                if (agg.errors.length) summary += ' Ошибки: ' + agg.errors[0];
+                if (foundStickerIds.length) {
+                    summary += ' Осталось необработанных: ' + foundStickerIds.length + ' (можно запустить повторно).';
+                }
+                $('describe-status').textContent = summary;
+                if (agg.described || agg.quarantined) {
+                    App.toast('Описано стикеров: ' + agg.described, agg.errors.length ? 'warning' : 'success');
+                }
                 loadQuarantine();
             });
         }
@@ -1631,14 +1996,23 @@
     const Calls = (function () {
         let state = { status: 'idle' };
         let available = null;    // { available: bool, reason: str }
+        let busy = false;
         let timerHandle = null;
         let timerBase = 0;       // ts начала текущего звонка
         let voicesLoaded = false;
+
+        function isInCall() {
+            return Boolean(state && (state.status === 'active' || state.status === 'ringing'));
+        }
 
         function fmtDur(seconds) {
             const s = Math.max(0, Math.floor(seconds || 0));
             const m = Math.floor(s / 60);
             return m + ':' + String(s % 60).padStart(2, '0');
+        }
+
+        function isGroupChat() {
+            return Number(C.id) < 0;
         }
 
         function paintBanner() {
@@ -1652,15 +2026,24 @@
             banner.hidden = false;
             const label = $('call-banner-label');
             const info = $('call-banner-info');
+            const group = Boolean(state.is_group || isGroupChat());
             if (state.status === 'ringing') {
-                label.textContent = state.direction === 'incoming' ? 'Входящий звонок' : 'Набираю…';
+                label.textContent = group ? 'Подключаюсь к войсу…'
+                    : (state.direction === 'incoming' ? 'Входящий звонок' : 'Набираю…');
             } else if (state.status === 'active') {
-                label.textContent = 'На связи';
+                label.textContent = group ? 'В войс-чате' : 'На связи';
             } else {
                 label.textContent = state.status;
             }
             const bits = [];
             if (state.peer_name) bits.push(state.peer_name);
+            if (group && state.active_speaker) bits.push('говорит: ' + state.active_speaker);
+            if (state.receiving_video) {
+                bits.push(state.video_stream === 'screen' ? 'видит экран' : 'видит камеру');
+            } else if (state.outgoing_video) {
+                bits.push('видеозвонок');
+            }
+            if (state.is_duplex) bits.push('full-duplex');
             if (state.voice) bits.push('голос ' + state.voice);
             if (state.model) bits.push(state.model);
             info.textContent = bits.join(' · ');
@@ -1670,21 +2053,31 @@
 
         function paintButton() {
             const button = $('call-btn');
+            const videoBtn = $('video-call-btn');
             if (!button) return;
-            if (available === null) { button.hidden = true; return; }
-            if (!available.available) {
+            if (available === null || !available.available) {
                 button.hidden = true;
+                if (videoBtn) videoBtn.hidden = true;
                 return;
             }
             button.hidden = false;
             // Иконка - SVG внутри кнопки; меняем только текст <span>.
             const label = button.querySelector('span') || button;
-            if (state && state.status === 'active') {
-                button.disabled = true;
-                label.textContent = 'Идёт звонок';
+            const group = isGroupChat();
+            button.disabled = busy;
+            if (isInCall()) {
+                button.classList.add('btn-danger');
+                label.textContent = group ? 'Выйти из войса' : 'Завершить звонок';
+                button.title = group ? 'Выйти из голосового чата' : 'Положить трубку';
+                if (videoBtn) videoBtn.hidden = true;
             } else {
-                button.disabled = false;
-                label.textContent = 'Позвонить';
+                button.classList.remove('btn-danger');
+                label.textContent = group ? 'Войс-чат' : 'Позвонить';
+                button.title = group ? 'Войти в групповой голосовой чат через Gemini Live' : 'Голосовой звонок через Gemini Live';
+                if (videoBtn) {
+                    videoBtn.hidden = group;
+                    videoBtn.disabled = busy;
+                }
             }
         }
 
@@ -1712,7 +2105,8 @@
             paintBanner();
             paintButton();
             if (previous.status === 'active' && (state.status === 'ended' || state.status === 'idle')) {
-                App.toast('Звонок завершён.', 'info');
+                App.toast(isGroupChat() ? 'Бот вышел из голосового чата.'
+                    : state.ended_reason === 'bot_hung_up' ? 'Бот положил трубку.' : 'Звонок завершён.', 'info');
                 // Telegram создаёт сервисное сообщение о звонке с задержкой -
                 // перечитываем историю несколько раз, иначе первый reload
                 // срабатывает раньше, чем message появляется в чате.
@@ -1778,26 +2172,47 @@
             }
         }
 
-        async function startOutgoing() {
+        async function toggleCall() {
+            if (busy) return;
+            if (isInCall()) {
+                await discard();
+            } else {
+                await startOutgoing(null);
+            }
+        }
+
+        async function startOutgoing(video) {
             if (!C.hasCharacter) { App.toast('Сначала выберите персонажа.', 'warning'); return; }
             if (!available || !available.available) {
                 App.toast(available && available.reason || 'Звонки недоступны.', 'error');
                 return;
             }
-            const button = $('call-btn');
-            if (button) button.disabled = true;
+            busy = true;
+            paintButton();
             try {
-                const data = await App.post(C.urls.callsStart, {});
+                const payload = video === null || video === undefined ? {} : { video: Boolean(video) };
+                const data = await App.post(C.urls.callsStart, payload);
                 if (data && data.call) applyState(data.call);
             } finally {
-                if (button) button.disabled = false;
+                busy = false;
+                paintButton();
             }
         }
 
         async function discard() {
-            if (!confirm('Положить трубку?')) return;
-            await App.post(C.urls.callsDiscard, {});
-            applyState({ status: 'ended' });
+            if (busy) return;
+            busy = true;
+            paintButton();
+            const discardButton = $('call-discard-btn');
+            if (discardButton) discardButton.disabled = true;
+            try {
+                await App.post(C.urls.callsDiscard, {});
+                applyState({ status: 'ended' });
+            } finally {
+                busy = false;
+                if (discardButton) discardButton.disabled = false;
+                paintButton();
+            }
         }
 
         // Один audio-элемент на весь таб: пока семпл грузится, новая кнопка отменит старую.
@@ -1876,6 +2291,33 @@
             } catch (err) { /* fallback-option уже стоит */ }
         }
 
+        let liveModelsById = {};
+
+        function updateLiveModelUi() {
+            const select = $('calls_live_model');
+            if (!select) return;
+            const id = select.value || '';
+            const meta = liveModelsById[id] || {};
+            const isDuplex = Boolean(meta.duplex || id.toLowerCase().indexOf('duplex') !== -1);
+            const duplexBox = $('calls-duplex-options');
+            if (duplexBox) duplexBox.hidden = !isDuplex;
+            const hint = $('calls-live-model-hint');
+            if (hint) {
+                const bits = [];
+                if (meta.note) bits.push(meta.note);
+                if (meta.limits && meta.limits.rpd) {
+                    bits.push('Лимит бесплатного ключа: ' + meta.limits.rpd + ' сессий/день' + (meta.limits.rpm ? ', ' + meta.limits.rpm + '/мин' : '') + '.');
+                }
+                if (bits.length) {
+                    hint.textContent = bits.join(' ');
+                } else if (isDuplex) {
+                    hint.textContent = 'Полнодуплексная аудио-видео модель (Live Interactions API): естественные перебивания, параллельная речь, камера и экран 1 FPS.';
+                } else {
+                    hint.textContent = 'Серии -live, native-audio и полнодуплексная gemini-live-duplex-1 (Live Interactions API с видео и естественными перебиваниями).';
+                }
+            }
+        }
+
         async function loadLiveModels() {
             const select = $('calls_live_model');
             if (!select || select.dataset.loaded) return;
@@ -1884,17 +2326,23 @@
                 const data = await App.get(C.urls.callsLiveModels);
                 const list = (data && data.models) || [];
                 if (!list.length) return;
-                const current = select.value || (data.default || 'gemini-3.8-live');
+                const current = select.value || data.default;
                 select.innerHTML = '';
+                liveModelsById = {};
                 list.forEach(function (m) {
                     const id = m.id || m.name;
-                    const label = (m.label || id) + (m.status && m.status !== 'stable' ? ' · ' + m.status : '');
+                    liveModelsById[id] = m;
+                    const parts = [m.label || id];
+                    if (m.duplex) parts.push('full-duplex · видео');
+                    if (m.status && m.status !== 'stable') parts.push(m.status);
+                    if (m.limits && m.limits.rpd) parts.push(m.limits.rpd + '/день');
                     const option = document.createElement('option');
                     option.value = id;
-                    option.textContent = label;
+                    option.textContent = parts.join(' · ');
                     if (id === current) option.selected = true;
                     select.appendChild(option);
                 });
+                updateLiveModelUi();
             } catch (err) { /* fallback-option уже стоит */ }
         }
 
@@ -1905,7 +2353,13 @@
             // Если звонок где-то повис в UI - здесь он уйдёт в idle.
             setInterval(fetchState, 15000);
             const button = $('call-btn');
-            if (button) button.addEventListener('click', startOutgoing);
+            if (button) button.addEventListener('click', toggleCall);
+            const videoBtn = $('video-call-btn');
+            if (videoBtn) videoBtn.addEventListener('click', function () {
+                if (!busy && !isInCall()) startOutgoing(true);
+            });
+            const liveModelSelect = $('calls_live_model');
+            if (liveModelSelect) liveModelSelect.addEventListener('change', updateLiveModelUi);
             const discardButton = $('call-discard-btn');
             if (discardButton) discardButton.addEventListener('click', discard);
             const previewButton = $('calls-preview-voice');
@@ -1930,6 +2384,7 @@
         const ACTIVE = ['pending', 'sending', 'auto', 'leaving'];
         const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
         let tasks = [];
+        let pendingWhisper = null;
         let kind = 'send';
         /* «Сейчас» - точное время нажатия «Запланировать», а не минута в поле. */
         let leaveNow = false;
@@ -1963,10 +2418,24 @@
             tasks = active.concat(finished);
         }
 
+        function renderWhisper() {
+            const box = $('whisper-active-box');
+            const textEl = $('whisper-active-text');
+            if (!box || !textEl) return;
+            if (pendingWhisper && pendingWhisper.text) {
+                box.hidden = false;
+                textEl.textContent = pendingWhisper.text;
+            } else {
+                box.hidden = true;
+                textEl.textContent = '';
+            }
+        }
+
         function render() {
-            const count = tasks.filter(isActive).length;
+            const count = tasks.filter(isActive).length + (pendingWhisper && pendingWhisper.text ? 1 : 0);
             const badge = $('schedule-count');
             if (badge) { badge.hidden = !count; badge.textContent = String(count); }
+            renderWhisper();
             const list = $('schedule-list');
             if (!list) return;
             if (!tasks.length) {
@@ -2007,12 +2476,15 @@
         }
 
         function load() {
-            return App.get(C.urls.scheduled).then(function (data) {
+            const pTasks = App.get(C.urls.scheduled).then(function (data) {
                 if (!data) return;
                 tasks = data.tasks || [];
                 sortTasks();
-                render();
             });
+            const pWhisper = C.urls.whisper ? App.get(C.urls.whisper).then(function (data) {
+                if (data) pendingWhisper = data.whisper || null;
+            }) : Promise.resolve();
+            return Promise.all([pTasks, pWhisper]).then(function () { render(); });
         }
 
         function receive(data) {
@@ -2021,6 +2493,12 @@
             tasks = tasks.filter(function (t) { return t.id !== task.id; });
             if (!data.removed) tasks.push(task);
             sortTasks();
+            render();
+        }
+
+        function receiveWhisper(data) {
+            if (!data || Number(data.chat_id) !== Number(C.id)) return;
+            pendingWhisper = data.whisper || null;
             render();
         }
 
@@ -2040,13 +2518,15 @@
         }
 
         function setKind(value) {
-            kind = value === 'leave' ? 'leave' : 'send';
+            kind = (value === 'leave' || value === 'whisper') ? value : 'send';
             document.querySelectorAll('#schedule-kind button').forEach(function (b) {
                 b.classList.toggle('active', b.dataset.kind === kind);
             });
             $('schedule-send-fields').hidden = kind !== 'send';
             $('schedule-leave-only').hidden = kind !== 'leave';
-            $('schedule-create').textContent = kind === 'leave' ? 'Запланировать уход' : 'Запланировать';
+            if ($('schedule-whisper-fields')) $('schedule-whisper-fields').hidden = kind !== 'whisper';
+            $('schedule-create').textContent = kind === 'leave' ? 'Запланировать уход'
+                : (kind === 'whisper' ? 'Прошептать' : 'Запланировать');
         }
 
         function open() {
@@ -2081,8 +2561,36 @@
             });
         }
 
+        function createWhisper() {
+            const input = $('whisper-text');
+            const text = (input && input.value || '').trim();
+            if (!text) { App.toast('Напишите, что прошептать нейросети.', 'error'); return; }
+            const sendNow = Boolean($('whisper-send-now') && $('whisper-send-now').checked);
+            const button = $('schedule-create');
+            button.disabled = true;
+            App.postJSON(C.urls.whisper, { text: text, send_now: sendNow }).then(function (data) {
+                button.disabled = false;
+                if (!data) return;
+                pendingWhisper = data.whisper || null;
+                if (input) input.value = '';
+                render();
+            });
+        }
+
+        function clearWhisper() {
+            const btn = $('whisper-clear-btn');
+            if (btn) btn.disabled = true;
+            App.post(C.urls.whisperClear, {}).then(function (data) {
+                if (btn) btn.disabled = false;
+                if (!data) return;
+                pendingWhisper = null;
+                render();
+            });
+        }
+
         function create() {
             if (kind === 'leave') { createLeave(); return; }
+            if (kind === 'whisper') { createWhisper(); return; }
             const runAt = toEpoch($('schedule-at').value);
             if (runAt === null) { App.toast('Укажите время отправки.', 'error'); return; }
             const auto = $('schedule-auto').checked;
@@ -2133,10 +2641,11 @@
                 const button = event.target.closest('button[data-act]');
                 if (button) act(button);
             });
+            if ($('whisper-clear-btn')) $('whisper-clear-btn').addEventListener('click', clearWhisper);
             load();
         }
 
-        return { init: init, load: load, receive: receive };
+        return { init: init, load: load, receive: receive, receiveWhisper: receiveWhisper };
     })();
 
     /* ==================== Запуск ==================== */
